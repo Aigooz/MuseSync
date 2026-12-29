@@ -38,9 +38,22 @@ if (-not $version) { throw 'Cannot read project version' }
 if (-not $OutputDirectory) { $OutputDirectory = "dist/releases/$version" }
 $output = AbsolutePath $OutputDirectory
 
-$player = Join-Path $build 'MuseSync-MuseScore3.exe'
-if (-not (Test-Path -LiteralPath $player)) {
-    throw "未找到播放器：$player。先执行：cmake --build <build> --target MuseSyncMs3Player"
+# The CI build uses the Visual Studio generator (per-config output), while local
+# Ninja trees put the EXE at the build root. Resolve either layout.
+$playerCandidates = @(
+    (Join-Path $build 'MuseSync-MuseScore3.exe'),
+    (Join-Path $build 'Release\MuseSync-MuseScore3.exe'),
+    (Join-Path $build 'RelWithDebInfo\MuseSync-MuseScore3.exe'),
+    (Join-Path $build 'Debug\MuseSync-MuseScore3.exe')
+)
+$player = $playerCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if (-not $player) {
+    $found = Get-ChildItem -LiteralPath $build -Recurse -File -Filter 'MuseSync-MuseScore3.exe' -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -notmatch '\\setup-out' } | Select-Object -First 1
+    if ($found) { $player = $found.FullName }
+}
+if (-not $player) {
+    throw "未找到播放器（已查找：$($playerCandidates -join '; ')，并在构建目录中递归搜索）。先执行：cmake --build <build> --config Release --target MuseSyncMs3Player"
 }
 
 $stageParent = (Resolve-Path -LiteralPath $build).ProviderPath
@@ -172,7 +185,7 @@ $iss = Join-Path $root 'installer/windows/setup-musesync-ms3.iss'
 $setupOut = Join-Path $build 'setup-out-ms3'
 New-Item -ItemType Directory -Path $setupOut -Force | Out-Null
 
-& $IsccPath "/DMyBuildDir=$build" "/DMyOutputDir=$setupOut" "/DMySourceDir=$root" $iss
+& $IsccPath "/DMyBuildDir=$build" "/DMyOutputDir=$setupOut" "/DMySourceDir=$root" "/DMyPlayerPath=$player" $iss
 if ($LASTEXITCODE -ne 0) { throw "Installer compiler failed: $LASTEXITCODE" }
 
 $installer = Get-ChildItem -LiteralPath $setupOut -Filter '*.exe' |

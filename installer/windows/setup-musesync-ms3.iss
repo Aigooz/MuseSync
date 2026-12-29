@@ -24,6 +24,13 @@
 #ifndef MyOutputDir
   #define MyOutputDir MyBuildDir + "\setup-out-ms3"
 #endif
+; The player EXE lives at the build root for Ninja builds and under the
+; per-config directory (e.g. Release\) for Visual Studio builds. The packaging
+; script passes the resolved path via /DMyPlayerPath; this default keeps the
+; script usable on its own with a flat Ninja build directory.
+#ifndef MyPlayerPath
+  #define MyPlayerPath MyBuildDir + "\MuseSync-MuseScore3.exe"
+#endif
 #define MyAppVersion ReadIni(AddBackslash(SourcePath) + "release.ini", "Release", "Version", "")
 #if MyAppVersion == ""
   #error Missing release.ini version
@@ -64,7 +71,7 @@ Name: "zhcn"; MessagesFile: "compiler:Default.isl,ChineseSimplified.isl"
 
 [Files]
 ; 播放器
-Source: "{#MyBuildDir}\MuseSync-MuseScore3.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MyPlayerPath}"; DestDir: "{app}"; Flags: ignoreversion
 ; 桥接插件 —— 安装到用户选的 MuseScore 3 插件目录
 Source: "{#MySourceDir}\companion\MuseSyncMS3\MuseSyncMS3.qml"; DestDir: "{code:PluginDir}"; Flags: ignoreversion
 Source: "{#MySourceDir}\companion\MuseSyncMS3\MS3Snapshot.js"; DestDir: "{code:PluginDir}"; Flags: ignoreversion
