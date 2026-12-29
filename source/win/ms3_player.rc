@@ -1,0 +1,3 @@
+#include "ms3_player_resource.h"
+
+IDI_MUSESYNC ICON "MuseSync.ico"

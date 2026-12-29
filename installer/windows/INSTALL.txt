@@ -1,4 +1,4 @@
-MuseSync 2.5.5 | Windows 64 位安装说明
+MuseSync 2.6.0 | Windows 64 位安装说明
 ====================================
 
 MuseSync 是配合 MuseScore 使用的 VST3 插件，不是独立播放器。
@@ -9,7 +9,8 @@ MuseSync 是配合 MuseScore 使用的 VST3 插件，不是独立播放器。
 
 版本兼容说明
 ------------
-- MuseScore 3：不支持。宿主本身不支持 VST3，安装器会拒绝该路径。
+- MuseScore 3：本 VST3 插件不支持（宿主不能加载 VST3）。请改用独立的
+  “MuseSync for MuseScore 3”安装包（桥接插件 + 伴随播放器）。
 - MuseScore 4.0–4.5：已增加旧版 Qt 5 设置组件、数值型播放时间接口
   和多声部速度读取兼容；通过模拟接口与 Qt 5 回归测试，待逐版本实机验证。
 - MuseScore 4.6–4.7：保留按谱面分段读取的新版接口路径，目标环境为 4.7。
@@ -22,7 +23,7 @@ MuseSync 是配合 MuseScore 使用的 VST3 插件，不是独立播放器。
 
 一、安装与启用
 --------------
-1. 双击 MuseSync-Setup-2.5.5-Windows-x64.exe，允许管理员权限。
+1. 双击 MuseSync-Setup-2.6.0-Windows-x64.exe，允许管理员权限。
 2. 选择 MuseScore 4 的安装文件夹。文件夹内应包含
    bin\MuseScore4.exe，不是存放谱面的文件夹，支持其他盘符。
 3. 安装器会同时安装 MuseSync VST3 和 MuseSync Bridge。

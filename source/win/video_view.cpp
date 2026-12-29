@@ -225,6 +225,17 @@ struct VideoView::Impl : std::enable_shared_from_this<VideoView::Impl>
     {
         LPWSTR text = nullptr;
         if (!args || FAILED (args->TryGetWebMessageAsString (&text))) return;
+        constexpr wchar_t endedPrefix[] = L"MuseSyncEnded:";
+        constexpr size_t endedPrefixLength = sizeof endedPrefix / sizeof endedPrefix[0] - 1;
+        if (text && std::wcsncmp (text, endedPrefix, endedPrefixLength) == 0)
+        {
+            wchar_t* end = nullptr;
+            const unsigned long value = std::wcstoul (text + endedPrefixLength, &end, 10);
+            if (end != text + endedPrefixLength && *end == L'\0')
+                audio->markEnded (static_cast<uint32_t> (value));
+            ::CoTaskMemFree (text);
+            return;
+        }
         constexpr wchar_t prefix[] = L"MuseSyncPCM:";
         constexpr size_t prefixLength = sizeof prefix / sizeof prefix[0] - 1;
         const size_t length = std::wcslen (text);

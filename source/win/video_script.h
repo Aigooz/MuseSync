@@ -110,6 +110,14 @@ inline constexpr wchar_t kVideoPlayerScript[] = LR"JS(
         if (element.muted) element.muted = false;
     }
     if (state.playing && bridge.context.state === 'suspended') bridge.context.resume().catch(() => {});
+    if (video.ended) {
+        if (bridge.endedGeneration !== state.generation) {
+            bridge.endedGeneration = state.generation;
+            window.chrome?.webview?.postMessage('MuseSyncEnded:' + state.generation);
+        }
+    } else {
+        bridge.endedGeneration = 0;
+    }
     const requested = state.t + (state.playing ? Math.max(0, performance.now() - state.at) / 1000 * state.rate : 0);
     const target = Math.max(0, Number.isFinite(video.duration) ? Math.min(requested, video.duration) : requested);
     const drift = target - video.currentTime;

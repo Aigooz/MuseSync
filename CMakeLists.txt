@@ -28,7 +28,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 # Keep the build target and bundle path stable for existing host references.
-project(MuseTone VERSION 2.5.5 LANGUAGES C CXX)
+project(MuseTone VERSION 2.6.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -163,6 +163,18 @@ else()
     target_link_libraries(MuseTone PRIVATE sdk pluginterfaces base)
 endif()
 
+# The VST3 SDK sets per-configuration bundle directories for Visual Studio,
+# but Ninja has no CMAKE_CONFIGURATION_TYPES; place its DLL in the bundle too.
+if(WIN32 AND COMMAND smtg_add_vst3plugin AND SMTG_CREATE_BUNDLE_FOR_WINDOWS AND
+   NOT CMAKE_CONFIGURATION_TYPES)
+    get_target_property(_musesync_package MuseTone SMTG_PLUGIN_PACKAGE_PATH)
+    get_target_property(_musesync_arch MuseTone SMTG_WIN_ARCHITECTURE_NAME)
+    if(_musesync_package AND _musesync_arch)
+        set_target_properties(MuseTone PROPERTIES
+            LIBRARY_OUTPUT_DIRECTORY "${_musesync_package}/Contents/${_musesync_arch}")
+    endif()
+endif()
+
 target_include_directories(MuseTone PRIVATE
     "${VST3_SDK_DIR}/vstgui4/vstgui/thirdparty/miniz"
     "${CMAKE_CURRENT_SOURCE_DIR}/source"
@@ -248,6 +260,81 @@ else()
 endif()
 
 #------------------------------------------------------------------------------
+# MuseScore 3 伴随播放器（Windows）
+#
+# MuseScore 3 不能加载 VST3，插件 API 也没有音频与播放位置，所以伴奏由这个
+# 独立进程播放：它复用同一套界面（WinView）与音频引擎，另外自己提供 WASAPI
+# 输出、UI Automation 读取宿主播放头，并通过桥接文件与 MuseScore 3 通信。
+# 详见 docs/MS3-ARCHITECTURE.md。
+#
+# 仅在 Windows 上构建；非 Windows 平台不提供 MuseScore 3 支持。
+#------------------------------------------------------------------------------
+if(WIN32)
+    set(MS3_PLAYER_SOURCES
+        source/player.cpp
+        source/pitchshift.cpp
+        source/tempo.cpp
+        source/scorebridge.cpp
+        source/third_party/minibpm/MiniBpm.cpp
+        source/ogg_vorbis.cpp
+        source/win/audiofile_win.cpp
+        source/win/crashguard_win.cpp
+        source/win/updater.cpp
+        source/win/video_view.cpp
+        source/win/gui_win.cpp
+        source/win/ms3_playhead.cpp
+        source/win/ms3_audio_out.cpp
+        source/win/ms3_backend.cpp
+        # The shipped player deliberately uses the stock MuseScore 3 path:
+        # QML metadata plus the host status readout and its own WASAPI output.
+        # The process-internal transport/audio experiment remains available to
+        # offline tests below, but is NOT linked into the release EXE.
+        source/win/ms3_standalone_stubs.cpp
+        source/win/ms3_selfcheck.cpp
+        source/win/ms3_player.cpp
+        source/win/ms3_player.rc
+        # gui_win.cpp references IPlugView::iid; the SDK defines those GUIDs
+        # here, and the VST3 plugin target gets them through sdk_common.
+        "${VST3_SDK_DIR}/public.sdk/source/common/commoniids.cpp"
+        "${VST3_SDK_DIR}/vstgui4/vstgui/thirdparty/miniz/miniz.c")
+
+    add_executable(MuseSyncMs3Player WIN32 ${MS3_PLAYER_SOURCES})
+    set_target_properties(MuseSyncMs3Player PROPERTIES OUTPUT_NAME "MuseSync-MuseScore3")
+    # Declare PerMonitorV2 at process startup, before any window or font exists.
+    # The standalone EXE otherwise inherits DPI virtualization from Windows and
+    # the whole editor is bitmap-stretched on scaled displays, which makes text
+    # look far softer than the same view rendered by MuseScore 4.
+    target_sources(MuseSyncMs3Player PRIVATE source/win/ms3_player.manifest)
+    if(MSVC)
+        target_link_options(MuseSyncMs3Player PRIVATE
+            "/MANIFEST:EMBED" "/MANIFESTUAC:NO")
+    endif()
+    target_compile_definitions(MuseSyncMs3Player PRIVATE
+        MUSETONE_VERSION="${PROJECT_VERSION}"
+        # Read the MuseScore 3 bridge file, never the MuseScore 4 one.
+        MUSESYNC_MS3_BRIDGE=1
+        MUSESYNC_MS3_STANDALONE_ONLY=1
+        UNICODE _UNICODE)
+    target_include_directories(MuseSyncMs3Player PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/source"
+        "${VST3_SDK_DIR}"
+        "${VST3_SDK_DIR}/vstgui4/vstgui/thirdparty/miniz")
+    target_link_libraries(MuseSyncMs3Player PRIVATE
+        avrt
+        pluginterfaces base
+        mfplat mfreadwrite mfuuid dbghelp ole32 oleaut32 uuid
+        user32 gdi32 comctl32 comdlg32 shell32 xmllite shlwapi
+        winhttp bcrypt crypt32)
+    # The shared view is built for the VST3 host; the player reuses it verbatim,
+    # so the same WebView2 switch applies to both.
+    if(WEBVIEW2_SDK_DIR AND EXISTS "${_WEBVIEW2_INCLUDE}/WebView2.h" AND EXISTS "${_WEBVIEW2_LIB}")
+        target_include_directories(MuseSyncMs3Player PRIVATE "${_WEBVIEW2_INCLUDE}")
+        target_compile_definitions(MuseSyncMs3Player PRIVATE MUSESYNC_HAS_WEBVIEW2=1)
+        target_link_libraries(MuseSyncMs3Player PRIVATE "${_WEBVIEW2_LIB}")
+    endif()
+endif()
+
+#------------------------------------------------------------------------------
 # Focused regression tests
 #------------------------------------------------------------------------------
 if(MUSETONE_BUILD_TESTS)
@@ -273,18 +360,26 @@ if(MUSETONE_BUILD_TESTS)
     add_executable(musetone_scorebridge_test tests/scorebridge_test.cpp source/scorebridge.cpp)
     target_include_directories(musetone_scorebridge_test PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/source" "${VST3_SDK_DIR}")
+    if(WIN32)
+        target_link_libraries(musetone_scorebridge_test PRIVATE shell32 ole32 uuid)
+    endif()
     add_test(NAME musetone_scorebridge_test COMMAND musetone_scorebridge_test)
     find_program(MUSETONE_NODE_EXECUTABLE node)
     if(MUSETONE_NODE_EXECUTABLE)
         add_test(NAME musetone_score_snapshot_test
             COMMAND "${MUSETONE_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/score_snapshot_test.cjs")
+        # MuseScore 3 bridge logic (snapshot encoding, seek selection, commands).
+        add_test(NAME musesync_ms3_snapshot_test
+            COMMAND "${MUSETONE_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/ms3_snapshot_test.cjs")
         add_test(NAME musesync_video_script_test
             COMMAND "${MUSETONE_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/video_script_test.cjs")
     endif()
     if(WIN32)
         add_executable(musetone_sync_test tests/sync_test.cpp ${AP_SOURCES}
             "${VST3_SDK_DIR}/public.sdk/source/common/memorystream.cpp")
-        target_compile_definitions(musetone_sync_test PRIVATE MUSETONE_VERSION="${PROJECT_VERSION}")
+        target_compile_definitions(musetone_sync_test PRIVATE
+            MUSETONE_VERSION="${PROJECT_VERSION}"
+            MUSESYNC_MS3_TEST_DIR_OVERRIDE=1)
         target_include_directories(musetone_sync_test PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/source" "${VST3_SDK_DIR}"
             "${VST3_SDK_DIR}/vstgui4/vstgui/thirdparty/miniz")
@@ -302,6 +397,84 @@ if(MUSETONE_BUILD_TESTS)
         target_include_directories(musesync_updater_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/source")
         target_link_libraries(musesync_updater_test PRIVATE winhttp bcrypt shell32 ole32 uuid)
         add_test(NAME musesync_updater_test COMMAND musesync_updater_test)
+        # MuseScore 3 playhead reader: reads the host's status readout through UI
+        # Automation. CTest selects the parser-only mode, without inspecting a
+        # running host; the executable can also be run manually for live checks.
+        add_executable(musesync_ms3_playhead_test
+            tests/ms3_playhead_test.cpp
+            source/win/ms3_playhead.cpp)
+        target_include_directories(musesync_ms3_playhead_test PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/source" "${CMAKE_CURRENT_SOURCE_DIR}/source/win")
+        target_link_libraries(musesync_ms3_playhead_test PRIVATE ole32 oleaut32 uuid user32)
+        add_test(NAME musesync_ms3_playhead_test COMMAND musesync_ms3_playhead_test --offline)
+        add_executable(musesync_ms3_timeline_test tests/ms3_timeline_test.cpp)
+        target_include_directories(musesync_ms3_timeline_test PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/source" "${VST3_SDK_DIR}")
+        add_test(NAME musesync_ms3_timeline_test COMMAND musesync_ms3_timeline_test)
+        add_executable(musesync_ms3_audio_out_test
+            tests/ms3_audio_out_test.cpp source/win/ms3_audio_out.cpp)
+        target_compile_definitions(musesync_ms3_audio_out_test PRIVATE
+            MUSESYNC_MS3_AUDIO_OFFLINE_TEST=1)
+        target_include_directories(musesync_ms3_audio_out_test PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/source")
+        target_link_libraries(musesync_ms3_audio_out_test PRIVATE ole32 uuid avrt)
+        add_test(NAME musesync_ms3_audio_out_test COMMAND musesync_ms3_audio_out_test)
+        add_executable(musesync_ms3_inproc_bridge_test
+            tests/ms3_inproc_bridge_test.cpp
+            source/win/ms3_inproc_bridge.cpp)
+        target_include_directories(musesync_ms3_inproc_bridge_test PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/source")
+        add_test(NAME musesync_ms3_inproc_bridge_test
+            COMMAND musesync_ms3_inproc_bridge_test)
+        add_executable(musesync_ms3_inproc_audio_test
+            tests/ms3_inproc_audio_test.cpp
+            source/win/ms3_inproc_audio.cpp)
+        target_include_directories(musesync_ms3_inproc_audio_test PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/source")
+        add_test(NAME musesync_ms3_inproc_audio_test
+            COMMAND musesync_ms3_inproc_audio_test)
+        add_executable(musesync_ms3_inproc_audio_producer_test
+            tests/ms3_inproc_audio_producer_test.cpp
+            source/win/ms3_inproc_audio.cpp
+            source/win/ms3_inproc_audio_producer.cpp)
+        target_include_directories(musesync_ms3_inproc_audio_producer_test PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/source"
+            "${CMAKE_CURRENT_SOURCE_DIR}/source/win")
+        add_test(NAME musesync_ms3_inproc_audio_producer_test
+            COMMAND musesync_ms3_inproc_audio_producer_test)
+        # MuseScore 3 backend: bridge INI -> shared decoder -> HostTimeline. This
+        # is the data path the companion player relies on, checked without a GUI.
+        add_executable(musesync_ms3_backend_test
+            tests/ms3_backend_test.cpp
+            source/win/ms3_backend.cpp
+            source/win/ms3_inproc_bridge.cpp
+            source/win/ms3_inproc_audio.cpp
+            source/win/ms3_inproc_audio_producer.cpp
+            source/win/ms3_playhead.cpp
+            source/player.cpp
+            source/pitchshift.cpp
+            source/tempo.cpp
+            source/scorebridge.cpp
+            source/third_party/minibpm/MiniBpm.cpp
+            source/ogg_vorbis.cpp
+            source/win/audiofile_win.cpp
+            source/win/crashguard_win.cpp
+            source/win/video_view.cpp
+            source/win/updater.cpp)
+        target_compile_definitions(musesync_ms3_backend_test PRIVATE
+            MUSETONE_VERSION="${PROJECT_VERSION}"
+            MUSESYNC_MS3_BRIDGE=1
+            MUSESYNC_MS3_OFFLINE_TEST=1)
+        target_include_directories(musesync_ms3_backend_test PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/source"
+            "${CMAKE_CURRENT_SOURCE_DIR}/source/win"
+            "${VST3_SDK_DIR}")
+        target_link_libraries(musesync_ms3_backend_test PRIVATE
+            pluginterfaces base
+            mfplat mfreadwrite mfuuid dbghelp ole32 oleaut32 uuid
+            user32 gdi32 comctl32 comdlg32 shell32 xmllite shlwapi
+            winhttp bcrypt crypt32)
+        add_test(NAME musesync_ms3_backend_test COMMAND musesync_ms3_backend_test)
         set_tests_properties(musetone_sync_test PROPERTIES ENVIRONMENT "MUSESYNC_DISABLE_UPDATE_CHECK=1")
     endif()
 endif()

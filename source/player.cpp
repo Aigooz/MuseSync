@@ -89,6 +89,10 @@ uint32_t Player::render(float** outL, float** outR, uint32_t numFrames, double h
     const bool loop = m_params.looping.load(std::memory_order_relaxed);
     // 每输出 1 帧，消耗多少源帧 = srcSr / hostSr
     // （44.1k 源在 48k 宿主下应放慢一点，实际消耗 0.91875 源帧/输出帧）
+    //
+    // 始终按原始速度播放。小漂移交给 0.22 秒阈值的硬对齐，绝不为追随
+    // MuseScore 3 UI Automation 的量化读数而改变采样步长：那会同时改变
+    // 速度和音高，听感就是持续“变调”或“发抖”。
     const double step = static_cast<double>(snap->sampleRate) / hostSampleRate;
 
     const size_t totalFrames = d.numFrames();
@@ -172,7 +176,10 @@ uint32_t Player::render(float** outL, float** outR, uint32_t numFrames, double h
 
     // 走到末尾且不循环 → 标记为停止
     if (!loop && m_readPos >= static_cast<double>(totalFrames))
+    {
         m_params.playing.store(false, std::memory_order_relaxed);
+        m_finished.fetch_add(1, std::memory_order_acq_rel);
+    }
 
     return numFrames;
 }

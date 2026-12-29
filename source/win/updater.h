@@ -11,8 +11,9 @@
 namespace ap::updates {
 
 struct Release { std::string version, filename, sha256; };
+enum class Target { vst3, museScore3 };
 bool newerVersion (const std::string& candidate, const std::string& current);
-Release parseChecksums (const std::string& text);
+Release parseChecksums (const std::string& text, Target target = Target::vst3);
 bool allowedUrl (const std::wstring& url);
 std::string sha256File (const std::filesystem::path& file);
 
@@ -34,7 +35,9 @@ void httpsGet (const std::wstring& url, const Sink& sink, const std::atomic<bool
 class Client
 {
 public:
-    explicit Client (std::string current, Transport transport = httpsGet);
+    explicit Client (std::string current, Transport transport = httpsGet,
+                     Target target = Target::vst3,
+                     std::filesystem::path downloadRoot = {});
     ~Client ();
     Status status () const;
     void check ();
@@ -47,6 +50,8 @@ private:
     void publish (Status status);
     std::string m_current;
     Transport m_transport;
+    Target m_target;
+    std::filesystem::path m_downloadRoot;
     mutable std::mutex m_mutex;
     Status m_status;
     std::atomic<bool> m_cancel {false};

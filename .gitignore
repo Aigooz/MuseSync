@@ -17,12 +17,17 @@ vst3sdk/
 # 系统垃圾
 .DS_Store
 *.o
+*.obj
 *.dSYM/
 *.log
 *.jsc
 companion/**/*.ini
 # Local desktop captures are not release assets.
 docs/*.png
+
+# Local probe binaries/sources and ad-hoc backups (never part of a release)
+/_*probe.*
+/backups/
 
 # IDE
 .vs/

@@ -60,6 +60,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'PyQt5 installation failed' }
           python tests/qml_bridge_test.py
           if ($LASTEXITCODE -ne 0) { throw 'QML bridge validation failed' }
+          python tests/ms3_qml_bridge_test.py
+          if ($LASTEXITCODE -ne 0) { throw 'MuseScore 3 QML bridge validation failed' }
       - name: Install packaging compiler
         shell: pwsh
         run: |
@@ -70,6 +72,12 @@ jobs:
       - name: Package release
         shell: pwsh
         run: ./tools/package-windows.ps1 -BuildDirectory build
+      # MuseScore 3 cannot load VST3, so its build is a companion player plus a
+      # QML bridge plugin, packaged separately from the Windows installer above.
+      # Both targets are already built by the step above; this packages them.
+      - name: Package MuseScore 3 build
+        shell: pwsh
+        run: ./tools/package-windows-ms3.ps1 -BuildDirectory build
       - name: Verify release archives
         shell: pwsh
         run: ./tests/release_package_test.ps1
@@ -83,6 +91,7 @@ jobs:
             dist/releases/*/*.exe
             dist/releases/*/*.zip
             dist/releases/*/SHA256SUMS.txt
+            dist/releases/*/SHA256SUMS-ms3.txt
             dist/releases/*/RELEASE-NOTES.md
           if-no-files-found: error
 
@@ -111,5 +120,5 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG already exists; preserving published assets."
           else
-            gh release create "$TAG" "$RELEASE_DIR"/*.exe "$RELEASE_DIR"/*.zip "$RELEASE_DIR/SHA256SUMS.txt" --verify-tag --title "MuseSync $VERSION" --notes-file "$RELEASE_DIR/RELEASE-NOTES.md"
+            gh release create "$TAG" "$RELEASE_DIR"/*.exe "$RELEASE_DIR"/*.zip "$RELEASE_DIR/SHA256SUMS.txt" "$RELEASE_DIR/SHA256SUMS-ms3.txt" --verify-tag --title "MuseSync $VERSION" --notes-file "$RELEASE_DIR/RELEASE-NOTES.md"
           fi

@@ -18,19 +18,20 @@ MuseSync 把伴奏放进 MuseScore 4：载入音频，对齐第一拍，再跟�
 
 ## 下载
 
-当前版本为 **MuseSync 2.5.5**，搭配 **MuseSync Bridge 1.4.0**。
+当前版本为 **MuseSync 2.6.0**，搭配 **MuseSync Bridge 1.4.0**。
 
 打开 [Releases 发布页](https://github.com/Aigooz/MuseSync/releases/latest)，下载：
 
 ```text
-MuseSync-Setup-2.5.5-Windows-x64.exe
+MuseSync-Setup-2.6.0-Windows-x64.exe
 ```
 
 **自己用，或者发给别人用，都只需要这个 EXE。** VST3、Bridge 和安装说明已经在里面，不用再找源码、SDK 或 ZIP。不过，它安装的是插件，不能单独当播放器用，电脑上还是要有 MuseScore 4。
 
 Windows ZIP 留给需要手动部署的人，Source ZIP 是源码。要核对下载文件，可以用同一发布页里的 `SHA256SUMS.txt`。
 
-2.5.5 重新设计视频小窗控制栏。[查看这次更新](docs/RELEASE-2.5.5.md)。
+2.6.0 新增 MuseScore 3 支持（独立伴随播放器 + QML 桥接），并启用统一的
+“Quiet Studio”配色。[查看这次更新](docs/RELEASE-2.6.0.md)。
 
 ## 可以做什么
 
@@ -62,10 +63,42 @@ Windows ZIP 留给需要手动部署的人，Source ZIP 是源码。要核对下
 | MuseScore 4.7 | 当前主要目标环境 |
 | MuseScore 4.6 | 保留新版谱面分段接口路径，仍需实际宿主验证 |
 | MuseScore 4.0–4.5 | 已包含旧接口分支，通过接口回归测试，尚未逐版本实机验证 |
-| MuseScore 3.x | **不支持**，宿主本身不支持加载 VST3 |
+| MuseScore 3.x | **支持官方 3.6.2 + MuseSync 伴随播放器**：QML 桥接同步谱面元数据，UIA 读取播放位置，独立 WASAPI 输出伴奏。见 [MuseScore 3 版说明](docs/MS3-ARCHITECTURE.md) |
 | macOS / Linux | 本仓库当前不提供与 Windows 新版功能对等的安装包 |
 
 通过自动化测试，不代表每个 4.x 补丁版本、每份谱子都已经实机试过。音符之间的速度标记、渐变速度、反复展开和临时播放速度倍率，仍可能让同步出现偏差。
+
+### MuseScore 3 为什么不一样
+
+MuseScore 3 既不支持 VST 插件，插件接口也不提供音频播放与播放位置。MuseSync
+因此使用未修改的官方 3.6.2，由 QML 桥接、伴随播放器和独立 WASAPI 共同工作。
+
+* **MuseSync Bridge（MS3 插件）**：装进 MuseScore 3 的插件目录，把当前谱面的
+  速度、拍号和小节信息发给播放器，并接收播放器的跳转请求。
+* **MuseSync 播放器（伴随程序）**：载入、解码和变调伴奏，界面复用 MuseScore 4
+  版代码。桥接文件由后台线程读取，播放位置由独立 UIA 线程读取，音频由专用
+  WASAPI 线程推进，避免文件 I/O 和谱面重绘阻塞声卡。
+* **位置与停止状态机**：谱面元数据、选区、UIA 播放状态和音频 seek 在后端统一
+  合并；暂停后会静音并丢弃旧音频包，避免重复播放或从头重启。
+
+**怎么装：** 从发布页下载
+`MuseSync-MuseScore3-Setup-<版本>-Windows-x64.exe`，直接运行。安装器会自动找到
+MuseScore 3 的「我的插件」目录（也可以手动改），把播放器和桥接插件一次装好。
+官方 3.6.2 安装后按提示做三步即可：
+
+1. 打开 MuseScore 3，「编辑 > 插件管理器」，勾选 **MuseSyncMS3**，确定；
+2. 「插件 > MuseSyncMS3」运行一次，右侧面板显示「已连接乐谱」就说明桥接在工作；
+3. 打开桌面上的 **MuseSync 播放器**，点「打开音频」载入伴奏，勾选「跟随谱面」。
+
+安装包不会覆盖或修改官方 `MuseScore3.exe`。这条路线无法获得 MuseScore 4
+VST3 那样的宿主音频回调和采样级 transport，但通过后台读取、帧级快照、自适应
+WASAPI 缓冲和统一的暂停/跳转状态机，已经消除 I/O 阻塞、重复播放和多次跳转
+累积漂移。
+
+不想用安装器的话，也可以用同目录的便携包 `MuseSync-MuseScore3-<版本>-Windows-x64.zip`
+手动把 `MuseScore3-Bridge` 里的两个文件拷进插件目录。
+
+细节、已知限制与实测数据见 [MuseScore 3 版说明](docs/MS3-ARCHITECTURE.md)。
 
 如果电脑里装了几个 MuseScore 4，Bridge 只会装进你在安装向导里选的那一个。换版本使用时，重新运行安装器，选择对应目录。
 

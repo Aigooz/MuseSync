@@ -23,6 +23,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cmath>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -77,6 +78,9 @@ struct MeasureOverride
     int bar = 1;           // Sequential index, independent of the printed number.
     double quarters = 4;
     int number = 1;
+    // Optional MS3 TimeSigMap denominator for an irregular measure. The
+    // nominal meter still determines how the musical grid is displayed.
+    int readoutDenom = 0;
 };
 
 struct TempoChange
@@ -115,6 +119,19 @@ public:
         return it->bpm;
     }
 
+    // Invert the same piecewise-constant tempo map used by secondsAtQuarter.
+    // The MS3 UI asks for a musical position on every refresh; keeping this
+    // lookup logarithmic avoids rebuilding all preceding bars just to label the
+    // current one.
+    double quarterAtSeconds (double seconds) const
+    {
+        if (!(seconds > 0.0)) return 0.0;
+        auto it = std::upper_bound (points.begin (), points.end (), seconds + 1e-8,
+            [] (double s, const Point& point) { return s < point.seconds; });
+        if (it != points.begin ()) --it;
+        return it->quarter + (seconds - it->seconds) * it->bpm / 60.0;
+    }
+
 private:
     struct Point { double quarter, seconds, bpm; };
     std::vector<Point> points;
@@ -125,11 +142,13 @@ struct BarMark
 {
     int    bar      = 1;      ///< 显示小节号（1 起；时间轴最前面可能是 0 或负数）
     double startSec = 0.0;    ///< 小节起点（秒）
+    double startQuarter = 0.0; ///< 四分音符为单位的谱面起点
     double beatSec  = 0.5;    ///< 该小节每拍时长 = quarterSec × (4/denom)
     double durationSec = 2.0;
     int number = 1;
     int    beats    = 4;
     int    denom    = 4;
+    int    readoutDenom = 4;
     bool   changed  = false;  ///< 该小节是不是拍号变化点
     std::vector<double> beatOffsets;
 };
@@ -156,7 +175,8 @@ inline void buildBars (double minSec, double maxSec, double offsetSec, double qu
                        const std::vector<TimeSigChange>& changes,
                        std::vector<BarMark>& out,
                        const std::vector<MeasureOverride>& measures = {},
-                       const std::vector<TempoChange>& tempos = {})
+                       const std::vector<TempoChange>& tempos = {},
+                       int stopBar = 0)
 {
     out.clear ();
     if (!(quarterSec > 0.0) || !(maxSec > minSec)) return;
@@ -176,7 +196,12 @@ inline void buildBars (double minSec, double maxSec, double offsetSec, double qu
     std::size_t mi = 0;
     double t        = offsetSec;
     double quarter = 0;
-    for (int n = 1; t <= maxSec && n <= kGuard; ++n)
+    // stopBar：只推进到第几小节为止（0 = 推到 maxSec）。
+    // 「小节号 -> 秒」这种查询只需要第 1 小节到目标小节这一段；没有这个上限时
+    // 每次查询都会把整曲推到 86400 秒（75 BPM 4/4 约 2.7 万小节，每小节还要分配
+    // 一个 beatOffsets 数组）。20 Hz 下那是每秒上百万次分配 —— 实测让播放器在
+    // 空闲时也吃掉 87% 的一个核，界面和音频线程互相抢核，读数就跟着抖。
+    for (int n = 1; t <= maxSec && n <= kGuard && (stopBar <= 0 || n <= stopBar); ++n)
     {
         bool changed = false;
         // 把所有「起小节 <= 当前小节」的变化都吃掉（ci 只前进，n 单调递增）
@@ -189,11 +214,13 @@ inline void buildBars (double minSec, double maxSec, double offsetSec, double qu
         }
         double barQuarters = 4.0 / curDenom * curBeats;
         int number = n;
+        int readoutDenom = curDenom;
         while (mi < measures.size () && measures[mi].bar < n) ++mi;
         if (mi < measures.size () && measures[mi].bar == n)
         {
             if (measures[mi].quarters > 0.0) barQuarters = measures[mi].quarters;
             number = measures[mi].number;
+            if (measures[mi].readoutDenom > 0) readoutDenom = measures[mi].readoutDenom;
         }
         const double startSeconds = tempoTimeline.secondsAtQuarter (quarter);
         const double barSec = tempoTimeline.secondsAtQuarter (quarter + barQuarters) - startSeconds;
@@ -202,10 +229,12 @@ inline void buildBars (double minSec, double maxSec, double offsetSec, double qu
             BarMark m;
             m.bar      = n;
             m.startSec = t;
+            m.startQuarter = quarter;
             m.durationSec = barSec;
             m.number = number;
             m.beats    = curBeats;
             m.denom    = curDenom;
+            m.readoutDenom = readoutDenom;
             m.beatSec  = quarterSec * (4.0 / static_cast<double> (curDenom));
             m.changed  = changed;
             for (int beat = 0; beat < curBeats; ++beat)
@@ -309,6 +338,25 @@ public:
                                            const std::vector<TimeSigChange>&,
                                            const std::vector<MeasureOverride>& = {},
                                            const std::vector<TempoChange>& = {}) {}
+        /// Shared-pointer form used by the MuseScore 3 bridge reader. The file
+        /// cache owns immutable vectors, so republishing the same snapshot can
+        /// be O(1) instead of copying a large tempo/meter map every second.
+        /// A distinct name avoids making existing `{}` calls ambiguous.
+        virtual void setLiveScoreMetadataShared (
+            float bpm, int beats, int denominator,
+            std::shared_ptr<const std::vector<TimeSigChange>> changes,
+            std::shared_ptr<const std::vector<MeasureOverride>> measures = {},
+            std::shared_ptr<const std::vector<TempoChange>> tempos = {})
+        {
+            static const std::vector<TimeSigChange> emptyChanges;
+            static const std::vector<MeasureOverride> emptyMeasures;
+            static const std::vector<TempoChange> emptyTempos;
+            setLiveScoreMetadata (
+                bpm, beats, denominator,
+                changes ? *changes : emptyChanges,
+                measures ? *measures : emptyMeasures,
+                tempos ? *tempos : emptyTempos);
+        }
         virtual void clearLiveScoreMetadata () {}
         virtual void setTheme (int) {}
         virtual int theme () const { return 1; }
@@ -328,20 +376,65 @@ public:
             double playheadSec = 0.0;   ///< 谱面位置（秒，自乐谱开头算）
             bool   playing = false;
             bool   inferredTransport = false;
+            /// The host revision of the playhead changed discontinuously and
+            /// the backend has a pending audio seek for it. The standalone MS3
+            /// player consumes this before rendering the next device block.
+            bool   seekPending = false;
+            /// Monotonically changes only when the host clock confirms a real
+            /// score discontinuity, not for ordinary 20 Hz stair steps.
+            uint64_t seekRevision = 0;
             bool   scoreTempoValid = false;
             float  scoreBpm = 0.0f;
             bool   scoreMeterValid = false;
             int    scoreBeats = 4;
             int    scoreDenominator = 4;
             bool   scoreSourceLive = false;
+            /// Bridge session and semantic-snapshot revision currently owned
+            /// by the backend. The MS3 UI consumes these fields instead of
+            /// reopening and decoding the same bridge INI a second time.
+            std::string bridgeSession;
+            uint64_t bridgeMetadataRevision = 0;
+            bool bridgeConnected = false;
+            /// The backend's already-merged stopped score position. This is
+            /// the single value the waveform and video should consume for the
+            /// MS3 status readout. Repositories must not independently parse
+            /// the selection file and run a second state machine over it.
+            bool   selectionValid = false;
+            double selectionSec = 0.0;
+            /// Immutable snapshot shared by repeated timeline reads. It may be
+            /// null for the MuseScore 4 backend, whose vectors come from atomic
+            /// host state.
+            std::shared_ptr<const std::vector<TimeSigChange>> sharedScoreTimeSigChanges;
+            std::shared_ptr<const std::vector<MeasureOverride>> sharedScoreMeasures;
+            std::shared_ptr<const std::vector<TempoChange>> sharedScoreTempos;
             std::vector<TimeSigChange> scoreTimeSigChanges;
             std::vector<MeasureOverride> scoreMeasures;
             std::vector<TempoChange> scoreTempos;
+            const std::vector<TimeSigChange>& effectiveTimeSigChanges () const
+            {
+                return sharedScoreTimeSigChanges
+                    ? *sharedScoreTimeSigChanges : scoreTimeSigChanges;
+            }
+            const std::vector<MeasureOverride>& effectiveMeasures () const
+            {
+                return sharedScoreMeasures ? *sharedScoreMeasures : scoreMeasures;
+            }
+            const std::vector<TempoChange>& effectiveTempos () const
+            {
+                return sharedScoreTempos ? *sharedScoreTempos : scoreTempos;
+            }
             // ProcessContext.state 的原始位图。仅用于一次性诊断：
             // 让用户实测一次就能从日志看出宿主到底填了哪些字段。
             uint32 rawState = 0;
         };
         virtual HostTimeline hostTimeline () const = 0;
+        /// Marks the start of one UI frame. Backends may use this to freeze
+        /// expensive host reads for the duration of a repaint. The next frame
+        /// starts a fresh read, so a Stop still wins at the next timer edge.
+        virtual void beginHostFrame () {}
+        /// Marks the end of the frame opened by beginHostFrame(). Backends must
+        /// not retain frame-only caches for direct hostTimeline() callers.
+        virtual void endHostFrame () {}
 
         //---- 视野状态（关掉编辑器再打开必须恢复）--------------------------------
         // 编辑器视图的寿命比处理器短：宿主关界面只销毁 PlugView，重开时视图是
@@ -381,6 +474,22 @@ public:
         // 出原因。有了这个计数，界面线程就能把这个隐形故障变成一条日志。
         // 正常情况下必须恒为 0（GUI 扫波形已改走不可变快照，不再持锁）。
         virtual uint64_t lockDropCount () const { return 0; }
+
+        //---- 音画追帧（可选实现，默认不做事）--------------------------------
+        // VST3 版本由宿主音频图驱动，伴奏与谱面本来就在同一条时间轴上，所以
+        // 这里保持空实现，行为完全不变。
+        //
+        // MuseScore 3 伴随播放器则不同：伴奏在另一个进程里播放，而谱面位置
+        // 只能从宿主的状态栏读数得到（见 source/win/ms3_playhead.h）。这时需要
+        // 「谱面走、伴奏跟」：小偏差改播放速率，大偏差才跳转。
+        // hostScoreSeconds < 0 表示宿主位置不可用（未连接或未播放）。
+        virtual void chaseHost (double hostScoreSeconds, bool hostPlaying,
+                                uint64_t hostJumpRevision = 0)
+        {
+            (void) hostScoreSeconds;
+            (void) hostPlaying;
+            (void) hostJumpRevision;
+        }
     };
 
     // 后端解析器：宿主可能先 createView（此时后端还没接上）后 connect，
@@ -419,6 +528,20 @@ public:
     // Windows 专用：请宿主按当前首选尺寸（含 DPI 缩放）重新调整窗口。
     // 只在 gui_win.cpp 里实现，其他平台不调用。
     void requestResizeToPreferred ();
+    // Windows 专用：顶层宿主收到 WM_DPICHANGED 但子窗口没有收到时，
+    // 显式把同一通知转给共享编辑器。
+    void notifyDpiChanged ();
+    using HostFrameObserver = std::function<void ()>;
+    // 独立播放器用：共享视图每完成一轮宿主刷新后通知顶层播放器，让 WASAPI
+    // 跟随与追帧复用同一份 hostTimeline 快照。VST3 宿主不安装此回调。
+    void setHostFrameObserver (HostFrameObserver observer)
+    {
+        m_hostFrameObserver = std::move (observer);
+    }
+    void notifyHostFrame ()
+    {
+        if (m_hostFrameObserver) m_hostFrameObserver ();
+    }
 
 private:
     Backend* m_backend = nullptr;
@@ -428,6 +551,7 @@ private:
     // getSize 之前上报的尺寸不一致，要通过 resizeView 请宿主重新调整窗口。
     // （Mac/Linux 版按规范原样存下来，但不主动请求缩放 —— 面板尺寸由宿主决定。）
     IPlugFrame* m_frame = nullptr;
+    HostFrameObserver m_hostFrameObserver;
     uint32 m_refCount = 0;
 };
 
@@ -439,9 +563,28 @@ struct GridMetadata
     int beats = 4;
     int denominator = 4;
     Source source = Source::Default;
+    // The host score map is immutable between edits. Share it instead of
+    // copying every meter/measure/tempo entry several times per repaint.
+    std::shared_ptr<const std::vector<TimeSigChange>> sharedChanges;
+    std::shared_ptr<const std::vector<MeasureOverride>> sharedMeasures;
+    std::shared_ptr<const std::vector<TempoChange>> sharedTempos;
+    // Storage for manually edited grids and for any producer which only has a
+    // temporary copy. Live MuseScore 3/4 data uses the shared views above.
     std::vector<TimeSigChange> changes;
     std::vector<MeasureOverride> measures;
     std::vector<TempoChange> tempos;
+    const std::vector<TimeSigChange>& effectiveChanges () const
+    {
+        return sharedChanges ? *sharedChanges : changes;
+    }
+    const std::vector<MeasureOverride>& effectiveMeasures () const
+    {
+        return sharedMeasures ? *sharedMeasures : measures;
+    }
+    const std::vector<TempoChange>& effectiveTempos () const
+    {
+        return sharedTempos ? *sharedTempos : tempos;
+    }
 };
 
 inline GridMetadata resolveGridMetadata (const PlugView::Backend& backend)
@@ -462,9 +605,22 @@ inline GridMetadata resolveGridMetadata (const PlugView::Backend& backend)
         grid.bpm = timeline.scoreBpm;
         grid.beats = timeline.scoreBeats;
         grid.denominator = timeline.scoreDenominator;
-        grid.changes = timeline.scoreTimeSigChanges;
-        grid.measures = timeline.scoreMeasures;
-        grid.tempos = timeline.scoreTempos;
+        // MuseScore 3 supplies all three as immutable shared snapshots. Copy
+        // the pointers in that case so a 20 Hz repaint does not duplicate the
+        // complete score map. Older/non-smart backends fall back to one copy.
+        if (timeline.sharedScoreTimeSigChanges &&
+            timeline.sharedScoreMeasures && timeline.sharedScoreTempos)
+        {
+            grid.sharedChanges = timeline.sharedScoreTimeSigChanges;
+            grid.sharedMeasures = timeline.sharedScoreMeasures;
+            grid.sharedTempos = timeline.sharedScoreTempos;
+        }
+        else
+        {
+            grid.changes = timeline.effectiveTimeSigChanges ();
+            grid.measures = timeline.effectiveMeasures ();
+            grid.tempos = timeline.effectiveTempos ();
+        }
     }
     else
     {
@@ -493,10 +649,54 @@ inline MusicalPosition musicalPosition (const GridMetadata& grid, double scoreSe
     position.beats = grid.beats;
     position.denominator = grid.denominator;
     const double seconds = std::max (0.0, scoreSeconds);
-    position.bpm = TempoTimeline (grid.bpm, grid.tempos).bpmAtSeconds (seconds);
+    const TempoTimeline tempoTimeline (grid.bpm, grid.effectiveTempos ());
+    position.bpm = tempoTimeline.bpmAtSeconds (seconds);
+
+    // The normal MS3 snapshot has no measure overrides: bar numbers are
+    // sequential and only the occasional meter change matters. Resolve that
+    // common case directly in quarter-note space. The old buildBars fallback is
+    // still needed for pickups, irregular bars and custom printed numbers, but
+    // it is no longer on the 20 Hz hot path for ordinary scores.
+    if (grid.effectiveMeasures ().empty ())
+    {
+        const double targetQuarter = tempoTimeline.quarterAtSeconds (seconds);
+        double startQuarter = 0.0;
+        int bar = 1;
+        int beats = normalizeBeatsPerBar (grid.beats, 4);
+        int denom = normalizeBeatDenom (grid.denominator, 4);
+        for (const auto& change : grid.effectiveChanges ())
+        {
+            const int changeBar = std::max (bar, change.bar);
+            const double barQuarters = 4.0 * beats / denom;
+            const double changeQuarter = startQuarter +
+                (changeBar - bar) * barQuarters;
+            if (targetQuarter < changeQuarter) break;
+            startQuarter = changeQuarter;
+            bar = changeBar;
+            beats = normalizeBeatsPerBar (change.beats, beats);
+            denom = normalizeBeatDenom (change.denom, denom);
+        }
+        const double currentBarQuarters = 4.0 * beats / denom;
+        const int barsAfter = currentBarQuarters > 0.0
+            ? static_cast<int> (std::floor ((targetQuarter - startQuarter) / currentBarQuarters))
+            : 0;
+        position.bar = std::max (1, bar + barsAfter);
+        position.beats = beats;
+        position.denominator = denom;
+        const double within = std::max (0.0, targetQuarter -
+            (startQuarter + barsAfter * currentBarQuarters));
+        const double beatQuarters = 4.0 / denom;
+        position.beat = beatQuarters > 0.0
+            ? std::clamp (static_cast<int> (std::floor (within / beatQuarters)) + 1, 1, beats)
+            : 1;
+        return position;
+    }
     std::vector<BarMark> bars;
+    // 上限就是查询时刻本身：buildBars 逐小节推进到 seconds 就停，所以代价与
+    // 「播放到第几小节」成正比，而不是与曲长成正比。
     buildBars (seconds, seconds + 1e-6, 0, 60.0 / grid.bpm, grid.beats, grid.denominator,
-               grid.changes, bars, grid.measures, grid.tempos);
+               grid.effectiveChanges (), bars, grid.effectiveMeasures (),
+               grid.effectiveTempos ());
     for (const auto& bar : bars)
     {
         if (bar.startSec > seconds + 1e-8) break;

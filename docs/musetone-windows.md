@@ -1,6 +1,6 @@
 # MuseSync 谱伴同步 for Windows
 
-当前发布版：**2.5.5**，同步组件：**MuseSync Bridge 1.4.0**。
+当前发布版：**2.6.0**，同步组件：**MuseSync Bridge 1.4.0**。
 
 原名 MuseTone。从 2.3.0 起，VST3 文件夹和内部模块已统一为 `MuseSync.vst3`。
 VST3 类 ID、参数状态、安装器身份及 `MuseToneSync` 同步路径保持不变。
@@ -8,11 +8,11 @@ VST3 类 ID、参数状态、安装器身份及 `MuseToneSync` 同步路径保�
 
 ## 下载与启用
 
-普通用户下载 `MuseSync-Setup-2.5.5-Windows-x64.exe`，核对同一发布页的
+普通用户下载 `MuseSync-Setup-2.6.0-Windows-x64.exe`，核对同一发布页的
 `SHA256SUMS.txt` 后安装。此 EXE 是安装器，不是独立播放器。
 需要 Windows 10/11 x64、官方 MuseScore 4 安装版，以及 Microsoft Edge WebView2 Runtime；安装前保存谱面并退出 MuseScore。分发时只需发送 EXE，对方无需源码或 ZIP，但仍需安装宿主并启用插件。Windows 11 通常已预装 WebView2 Runtime；若视频窗口提示缺少运行时，请从微软官方渠道安装 Evergreen WebView2 Runtime。
 
-MuseScore 3 不支持 VST3，因此不支持本插件。4.0–4.5 已增加旧版 Qt 5 设置读写、数值型时间接口及多声部速度扫描兼容；4.6–4.7 保留新版分段路径。两套接口均有回归测试，但尚未逐个版本实机验证，不能保证所有 4.x 构建。旧版在音符之间的速度标记、渐变速度、反复和播放倍率方面仍可能偏移，推荐较新的官方 4.x。多个 4.x 共存时，Bridge 只安装到向导所选版本，换用其他版本需重新选择目录安装。
+MuseScore 3 不支持 VST3，因此不能安装本插件；它的支持在独立的“MuseSync for MuseScore 3”安装包里，由 QML 桥接插件和伴随播放器组成（见 [MuseScore 3 版说明](MS3-ARCHITECTURE.md)）。4.0–4.5 已增加旧版 Qt 5 设置读写、数值型时间接口及多声部速度扫描兼容；4.6–4.7 保留新版分段路径。两套接口均有回归测试，但尚未逐个版本实机验证，不能保证所有 4.x 构建。旧版在音符之间的速度标记、渐变速度、反复和播放倍率方面仍可能偏移，推荐较新的官方 4.x。多个 4.x 共存时，Bridge 只安装到向导所选版本，换用其他版本需重新选择目录安装。
 
 安装时选择包含 `bin\MuseScore4.exe` 的 MuseScore 目录，支持其他盘符。
 安装器会同时部署 VST3 和 Bridge。重启后在插件管理中启用 `MuseSync Bridge`，

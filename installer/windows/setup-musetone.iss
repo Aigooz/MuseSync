@@ -130,11 +130,17 @@ function ScoreDirectoryError(Path: String): String;
 begin
   Result := '';
   if IsMuseScoreDir(Path) then exit;
+  // MuseScore 3 cannot load VST3 at all. Its support lives in the separate
+  // MuseSync for MuseScore 3 build (a companion player plus a bridge plugin),
+  // so the message points there instead of just refusing.
   if FileExists(AddBackslash(Path) + 'bin\MuseScore3.exe') or
      FileExists(AddBackslash(Path) + 'bin\mscore.exe') then
-    Result := '检测到 MuseScore 3。该版本不支持 VST3，无法使用 MuseSync。请安装 MuseScore 4 后重新选择其安装文件夹。'
+    Result := '检测到 MuseScore 3。MuseScore 3 不支持 VST3，无法安装本插件；' +
+              '请改用“MuseSync for MuseScore 3”（桥接插件 + 伴随播放器），' +
+              '或安装 MuseScore 4 后重新选择其安装文件夹。'
   else
-    Result := '未找到 MuseScore 4。请选择包含 bin\MuseScore4.exe 的安装文件夹。MuseScore 3 不支持 VST3，不能安装本插件。';
+    Result := '未找到 MuseScore 4。请选择包含 bin\MuseScore4.exe 的安装文件夹。' +
+              'MuseScore 3 不支持 VST3，请改用“MuseSync for MuseScore 3”。';
 end;
 
 function DetectMuseScore(): String;

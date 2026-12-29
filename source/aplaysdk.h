@@ -127,6 +127,13 @@ public:
     void setTheme (int value) override;
     int theme () const override;
     ap::PlugView::Backend::HostTimeline hostTimeline () const override;
+    void chaseHost (double hostScoreSeconds, bool hostPlaying,
+                    uint64_t hostJumpRevision = 0) override
+    {
+        (void) hostScoreSeconds;
+        (void) hostPlaying;
+        (void) hostJumpRevision;
+    }
 
     // 拍号变化（按小节覆盖；见 gui.h 的 TimeSigChange）。
     void getTimeSigChanges (std::vector<ap::TimeSigChange>& out) const override;
@@ -187,6 +194,9 @@ private:
     std::vector<ap::TimeSigChange> m_liveScoreChanges;
     std::vector<ap::MeasureOverride> m_liveScoreMeasures;
     std::vector<ap::TempoChange> m_liveScoreTempos;
+    std::shared_ptr<const std::vector<ap::TimeSigChange>> m_liveScoreChangesView;
+    std::shared_ptr<const std::vector<ap::MeasureOverride>> m_liveScoreMeasuresView;
+    std::shared_ptr<const std::vector<ap::TempoChange>> m_liveScoreTemposView;
 
     //---- 拍号变化表（按小节覆盖；见 gui.h 的 TimeSigChange）----
     // 另一把独立小锁：它只被界面线程与宿主的状态存取线程（setState/getState）

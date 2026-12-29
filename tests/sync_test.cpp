@@ -158,11 +158,46 @@ struct TestSeekBridge
     std::filesystem::path directory;
     TestSeekBridge ()
     {
-        wchar_t executable[32768] {};
-        check (GetModuleFileNameW (nullptr, executable, 32768) != 0, "test executable path");
-        directory = std::filesystem::path (executable).parent_path ().parent_path () / "plugins" / "MuseToneSync";
-        check (!std::filesystem::exists (directory), "seek bridge fixture must not replace existing files");
-        std::filesystem::create_directories (directory);
+        wchar_t temporary[32768] {};
+        check (GetTempPathW (32768, temporary) != 0, "test temporary path");
+        directory = std::filesystem::path (temporary) /
+            (L"MuseTone-test-bridge-" + std::to_wstring (GetCurrentProcessId ()));
+        // A previous interrupted run can leave the fixture behind. Reuse only
+        // the two files this test owns; preserving the user's real bridge files
+        // and the assertion when the directory contains anything else.
+        const auto snapshotFile = directory / "MuseToneSync.ini";
+        const auto commandFile = directory / "MuseToneCommands.ini";
+        const auto cleanFixture = [&] {
+            std::error_code error;
+            std::filesystem::remove (snapshotFile, error);
+            std::filesystem::remove (commandFile, error);
+            std::filesystem::create_directories (directory, error);
+            return !error;
+        };
+        if (std::filesystem::exists (directory))
+        {
+            bool onlyOwnedFiles = true;
+            for (const auto& entry : std::filesystem::directory_iterator (directory))
+            {
+                const auto name = entry.path ().filename ();
+                if (name != snapshotFile.filename () &&
+                    name != commandFile.filename ())
+                {
+                    onlyOwnedFiles = false;
+                    break;
+                }
+            }
+            check (onlyOwnedFiles, "seek bridge fixture must not replace existing files");
+            if (!onlyOwnedFiles) return;
+            check (cleanFixture (), "replace interrupted seek bridge fixture");
+        }
+        else
+        {
+            check (cleanFixture (), "create isolated seek bridge fixture");
+        }
+        check (SetEnvironmentVariableW (
+            L"MUSESYNC_MS3_TEST_DIR", directory.c_str ()) != 0,
+            "point shared bridge reader at isolated fixture");
         const std::string snapshot = "MT2|" + std::to_string (ap::scoreBridgeNowMs ()) + "|120|4|4|||1000-1";
         static const wchar_t digits[] = L"0123456789abcdef";
         std::wstring hex;
@@ -193,6 +228,7 @@ struct TestSeekBridge
     ~TestSeekBridge ()
     {
         std::error_code error;
+        SetEnvironmentVariableW (L"MUSESYNC_MS3_TEST_DIR", nullptr);
         std::filesystem::remove (directory / "MuseToneSync.ini", error);
         std::filesystem::remove (directory / "MuseToneCommands.ini", error);
         std::filesystem::remove (directory, error);
@@ -436,15 +472,16 @@ void liveScoreTests ()
     check (grid.source == ap::GridMetadata::Source::Default && grid.bpm == 120 &&
            grid.beats == 4 && grid.denominator == 4, "missing host info retains default grid");
     std::vector<ap::BarMark> bars;
-    ap::buildBars (0, 8, 0, 60.0 / grid.bpm, grid.beats, grid.denominator, grid.changes, bars);
+    ap::buildBars (0, 8, 0, 60.0 / grid.bpm, grid.beats, grid.denominator,
+                   grid.effectiveChanges (), bars);
     check (!bars.empty (), "missing host info retains bar numbers");
 
     backend->setTimeSigChange (6, 5, 4);
     backend->setLiveScoreMetadata (90, 7, 8, {{3, 3, 4}}, {{1, 1, 0}}, {{4, 60}});
     const auto tl = backend->hostTimeline ();
     check (tl.scoreSourceLive && tl.scoreBpm == 90 && tl.scoreBeats == 7 &&
-           tl.scoreDenominator == 8 && tl.scoreTimeSigChanges.size () == 1 &&
-           tl.scoreMeasures.size () == 1 && tl.scoreTempos.size () == 1,
+           tl.scoreDenominator == 8 && tl.effectiveTimeSigChanges ().size () == 1 &&
+           tl.effectiveMeasures ().size () == 1 && tl.effectiveTempos ().size () == 1,
            "proxy forwards live metadata / pickup duration / tempo changes");
     fixture.context.tempo = 150;
     fixture.context.timeSigNumerator = 4;
@@ -452,17 +489,23 @@ void liveScoreTests ()
     fixture.block (0, ProcessContext::kTempoValid | ProcessContext::kTimeSigValid);
     grid = ap::resolveGridMetadata (*backend);
     check (grid.source == ap::GridMetadata::Source::LiveScore && grid.bpm == 90 &&
-           grid.beats == 7 && grid.changes.size () == 1 && grid.measures.front ().quarters == 1 && grid.tempos.size () == 1,
+           grid.beats == 7 && grid.effectiveChanges ().size () == 1 &&
+           grid.effectiveMeasures ().front ().quarters == 1 &&
+           grid.effectiveTempos ().size () == 1,
            "opening score metadata authoritative for grid");
     backend->setFollowScore (false);
     backend->setGridBPM (110);
     grid = ap::resolveGridMetadata (*backend);
     check (grid.source == ap::GridMetadata::Source::Manual && grid.bpm == 110 &&
-           grid.changes.size () == 1 && grid.changes.front ().bar == 6, "manual meter map remains independent");
+           grid.effectiveChanges ().size () == 1 &&
+           grid.effectiveChanges ().front ().bar == 6,
+           "manual meter map remains independent");
     backend->setFollowScore (true);
     backend->setLiveScoreMetadata (132, 6, 8, {});
     grid = ap::resolveGridMetadata (*backend);
-    check (grid.bpm == 132 && grid.beats == 6 && grid.changes.empty () && grid.measures.empty () && grid.tempos.empty (),
+    check (grid.bpm == 132 && grid.beats == 6 &&
+           grid.effectiveChanges ().empty () && grid.effectiveMeasures ().empty () &&
+           grid.effectiveTempos ().empty (),
            "project switch replaces entire live map");
     backend->clearLiveScoreMetadata ();
     grid = ap::resolveGridMetadata (*backend);
@@ -713,12 +756,12 @@ void hiddenControlTests (const std::filesystem::path& wave)
     backend.setTheme (1);
     SendMessageW (panel, WM_TIMER, 1200, 0);
     SendMessageW (meter, WM_PRINTCLIENT, reinterpret_cast<WPARAM> (memory), PRF_CLIENT);
-    check (GetPixel (memory, r.right - 3, r.bottom / 2) == RGB (32, 34, 37),
+    check (GetPixel (memory, r.right - 3, r.bottom / 2) == RGB (30, 32, 35),
            "dark meter arrow area has no white native button");
     backend.setTheme (2);
     SendMessageW (panel, WM_TIMER, 1200, 0);
     SendMessageW (meter, WM_PRINTCLIENT, reinterpret_cast<WPARAM> (memory), PRF_CLIENT);
-    check (GetPixel (memory, r.right - 3, r.bottom / 2) == RGB (18, 18, 18),
+    check (GetPixel (memory, r.right - 3, r.bottom / 2) == RGB (14, 15, 16),
            "black meter face follows its surface color");
 
     const auto compact = ap::ui::arrange (ap::ui::minWidth, ap::ui::minHeight);
@@ -1510,6 +1553,10 @@ int main (int argc, char** argv)
 {
     const auto directory = std::filesystem::temp_directory_path () /
         (L"MuseTone-test-" + std::to_wstring (GetCurrentProcessId ()));
+    const auto stage = [] (const char* name) {
+        std::fprintf (stderr, "stage: %s\n", name);
+        std::fflush (stderr);
+    };
     try
     {
         if (argc == 3 && std::strcmp (argv[1], "--video-probe") == 0)
@@ -1549,16 +1596,26 @@ int main (int argc, char** argv)
         std::filesystem::create_directory (directory);
         const auto wave = directory / "test.wav";
         writeWave (wave);
+        stage ("host identity");
         hostIdentityTests ();
+        stage ("score parsing");
         scoreTests (directory);
+        stage ("transport");
         transportTests (wave);
+        stage ("pitch output");
         pitchOutputTests (wave);
+        stage ("video audio");
         videoAudioTests ();
+        stage ("browser audio");
         browserAudioTests ();
+        stage ("live score metadata");
         liveScoreTests ();
         writeWave (wave, true);
+        stage ("hidden controls");
         hiddenControlTests (wave);
+        stage ("video controls");
         videoControlTests (wave);
+        stage ("tempo controls");
         tempoControlTests (wave);
         // Only the explicitly created test directory is removed.
         std::filesystem::remove_all (directory);

@@ -38,7 +38,7 @@ using namespace Steinberg::Vst;
 static constexpr uint32 kAPlayDistributable = 1 << 0;
 
 #ifndef MUSETONE_VERSION
-#define MUSETONE_VERSION "2.5.5"
+#define MUSETONE_VERSION "2.6.0"
 #endif
 #define APLAY_VERSION_WSTR STR16 (MUSETONE_VERSION)
 
@@ -263,6 +263,12 @@ public:
     {
         APlayProcessor* p = currentProcessor ();
         return p ? p->hostTimeline () : ap::PlugView::Backend::HostTimeline {};
+    }
+    void chaseHost (double hostScoreSeconds, bool hostPlaying,
+                    uint64_t hostJumpRevision = 0) override
+    {
+        if (auto* p = currentProcessor ())
+            p->chaseHost (hostScoreSeconds, hostPlaying, hostJumpRevision);
     }
     void setFollowScore (bool value) override
     {
@@ -1108,9 +1114,19 @@ ap::PlugView::Backend::HostTimeline APlayProcessor::hostTimeline () const
             t.scoreBpm = m_liveScoreBpm;
             t.scoreBeats = m_liveScoreBeats;
             t.scoreDenominator = m_liveScoreDenominator;
-            t.scoreTimeSigChanges = m_liveScoreChanges;
-            t.scoreMeasures = m_liveScoreMeasures;
-            t.scoreTempos = m_liveScoreTempos;
+            if (m_liveScoreChangesView && m_liveScoreMeasuresView &&
+                m_liveScoreTemposView)
+            {
+                t.sharedScoreTimeSigChanges = m_liveScoreChangesView;
+                t.sharedScoreMeasures = m_liveScoreMeasuresView;
+                t.sharedScoreTempos = m_liveScoreTemposView;
+            }
+            else
+            {
+                t.scoreTimeSigChanges = m_liveScoreChanges;
+                t.scoreMeasures = m_liveScoreMeasures;
+                t.scoreTempos = m_liveScoreTempos;
+            }
         }
     }
     return t;
@@ -1131,6 +1147,12 @@ void APlayProcessor::setLiveScoreMetadata (float bpm, int beats, int denominator
     m_liveScoreChanges = changes;
     m_liveScoreMeasures = measures;
     m_liveScoreTempos = tempos;
+    m_liveScoreChangesView =
+        std::make_shared<const std::vector<ap::TimeSigChange>> (changes);
+    m_liveScoreMeasuresView =
+        std::make_shared<const std::vector<ap::MeasureOverride>> (measures);
+    m_liveScoreTemposView =
+        std::make_shared<const std::vector<ap::TempoChange>> (tempos);
     m_liveScoreValid = true;
 }
 
@@ -1141,6 +1163,9 @@ void APlayProcessor::clearLiveScoreMetadata ()
     m_liveScoreChanges.clear ();
     m_liveScoreMeasures.clear ();
     m_liveScoreTempos.clear ();
+    m_liveScoreChangesView.reset ();
+    m_liveScoreMeasuresView.reset ();
+    m_liveScoreTemposView.reset ();
 }
 
 void APlayProcessor::setFollowScore (bool value) { m_followScore.store (value); }

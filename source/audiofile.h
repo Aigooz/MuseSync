@@ -95,6 +95,13 @@ public:
 
     void setPlaying(bool b) { m_params.playing.store(b, std::memory_order_relaxed); }
     bool playing() const { return m_params.playing.load(std::memory_order_relaxed); }
+    /// Monotonic number of natural end-of-audio transitions. Consumers compare
+    /// edges instead of reading the current bool, because a later host Play can
+    /// arrive right after render has already stopped the Player.
+    uint64_t finishedCount() const
+    {
+        return m_finished.load(std::memory_order_acquire);
+    }
 
     void setLooping(bool b) { m_params.looping.store(b, std::memory_order_relaxed); }
     bool looping() const { return m_params.looping.load(std::memory_order_relaxed); }
@@ -282,6 +289,23 @@ public:
     void seekTo(double sec)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
+        seekToLocked(sec);
+    }
+
+    /// Realtime-consumer variant of seekTo(). If the UI is currently replacing
+    /// the audio snapshot, leave the request pending instead of blocking the
+    /// device thread.
+    bool trySeekTo(double sec)
+    {
+        std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
+        if (!lock.owns_lock()) return false;
+        seekToLocked(sec);
+        return true;
+    }
+
+private:
+    void seekToLocked(double sec)
+    {
         if (!m_srcSampleRate) return;
         std::shared_ptr<const AudioData> s = audioSnapshot();
         const double total = s ? static_cast<double>(s->numFrames()) : 0.0;
@@ -309,7 +333,6 @@ public:
         m_offsetDirty = false;
     }
 
-private:
     static float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
 
     //---- 偏移生效逻辑 -----------------------------------------------------
@@ -355,7 +378,12 @@ private:
     bool     m_offsetDirty = true;     ///< 强制重新套用偏移（换文件/卸载后）
     bool     m_wasPlaying = false;     ///< 上一块的播放状态，用于识别「恢复播放」
 
+    /// 播放速率倍数（1.0 = 原速）。MuseScore 3 伴随播放器用它做小幅度漂移修正：
+    /// 与宿主播放头差一点点时改速率而不是跳变，听感上察觉不到。VST3 版本
+    /// 始终为 1.0，行为不变。
+
     std::atomic<uint64_t> m_lockDrops {0};   ///< 抢不到锁而丢块的累计次数（只增不改）
+    std::atomic<uint64_t> m_finished {0};    ///< natural end-of-audio edges
 };
 
 //------------------------------------------------------------------------------

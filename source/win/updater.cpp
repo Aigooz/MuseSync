@@ -122,10 +122,12 @@ bool newerVersion (const std::string& candidate, const std::string& current)
     return versionParts (candidate) > versionParts (current);
 }
 
-Release parseChecksums (const std::string& text)
+Release parseChecksums (const std::string& text, Target target)
 {
     if (text.size () > 65536) throw std::runtime_error ("manifest size");
-    static const std::regex linePattern (R"(^([a-fA-F0-9]{64}) [ *](MuseSync-Setup-([0-9]+\.[0-9]+\.[0-9]+)-Windows-x64\.exe)\r?$)");
+    static const std::regex vstPattern (R"(^([a-fA-F0-9]{64}) [ *](MuseSync-Setup-([0-9]+\.[0-9]+\.[0-9]+)-Windows-x64\.exe)\r?$)");
+    static const std::regex ms3Pattern (R"(^([a-fA-F0-9]{64}) [ *](MuseSync-MuseScore3-Setup-([0-9]+\.[0-9]+\.[0-9]+)-Windows-x64\.exe)\r?$)");
+    const auto& linePattern = target == Target::museScore3 ? ms3Pattern : vstPattern;
     Release result;
     std::istringstream stream (text);
     std::string line;
@@ -247,7 +249,10 @@ std::string sha256File (const std::filesystem::path& file)
     return result;
 }
 
-Client::Client (std::string current, Transport transport) : m_current (std::move (current)), m_transport (std::move (transport)) {}
+Client::Client (std::string current, Transport transport, Target target,
+                std::filesystem::path downloadRoot)
+    : m_current (std::move (current)), m_transport (std::move (transport)),
+      m_target (target), m_downloadRoot (std::move (downloadRoot)) {}
 Client::~Client () { stop (); }
 Status Client::status () const { std::lock_guard<std::mutex> lock (m_mutex); return m_status; }
 void Client::publish (Status next) { std::lock_guard<std::mutex> lock (m_mutex); next.revision = m_status.revision + 1; m_status = std::move (next); }
@@ -274,19 +279,22 @@ void Client::run (bool download)
 {
     auto s = status ();
     std::filesystem::path partial;
+    std::filesystem::path folder;
     try
     {
         if (!download)
         {
             std::string manifest;
-            m_transport (releaseRoot + L"latest/download/SHA256SUMS.txt",
+            const wchar_t* manifestName = m_target == Target::museScore3
+                ? L"SHA256SUMS-ms3.txt" : L"SHA256SUMS.txt";
+            m_transport (releaseRoot + L"latest/download/" + manifestName,
                 [&] (const char* data, size_t size, uint64_t total) {
                     if (m_cancel || total > 65536 || manifest.size () + size > 65536) return false;
                     if (size) manifest.append (data, size);
                     return true;
                 }, m_cancel);
             if (m_cancel) throw std::runtime_error ("cancel");
-            s.release = parseChecksums (manifest);
+            s.release = parseChecksums (manifest, m_target);
             s.phase = newerVersion (s.release.version, m_current) ? Phase::available : Phase::current;
             s.message = s.phase == Phase::available ? L"发现新版本 " + wide (s.release.version) : L"当前已是最新版本";
             s.installer.clear ();
@@ -297,8 +305,10 @@ void Client::run (bool download)
             if (FAILED (CoCreateGuid (&id))) throw std::runtime_error ("download id");
             wchar_t guid[40] {};
             StringFromGUID2 (id, guid, 40);
-            const auto folder = downloadDirectory () / guid;
-            std::filesystem::create_directory (folder);
+            const auto root = m_downloadRoot.empty () ? downloadDirectory () : m_downloadRoot;
+            std::filesystem::create_directories (root);
+            folder = root / guid;
+            if (!std::filesystem::create_directory (folder)) throw std::runtime_error ("download folder exists");
             s.installer = folder / wide (s.release.filename);
             partial = s.installer;
             partial += L".part";
@@ -329,6 +339,7 @@ void Client::run (bool download)
     {
         std::error_code error;
         if (!partial.empty ()) std::filesystem::remove (partial, error);
+        if (!folder.empty ()) std::filesystem::remove (folder, error); // only if empty
         s.installer.clear ();
         s.phase = m_cancel && !s.release.filename.empty () ? Phase::available : Phase::failed;
         s.message = m_cancel ? L"已取消，可重新检查或下载" : download ? L"下载或校验失败，请重试" : L"检查失败，请检查网络后重试";

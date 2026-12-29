@@ -9,6 +9,7 @@ using namespace ap::updates;
 namespace {
 const std::string abcHash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 const std::string manifest = abcHash + "  MuseSync-Setup-2.10.0-Windows-x64.exe\r\n";
+const std::string ms3Manifest = abcHash + "  MuseSync-MuseScore3-Setup-2.10.0-Windows-x64.exe\r\n";
 void check (bool value, const char* message) { if (!value) throw std::runtime_error (message); }
 template<class F> void rejects (F action, const char* message)
 {
@@ -69,6 +70,9 @@ int main (int argc, char**)
         rejects ([] { newerVersion ("v2.3.0", "2.2.0"); }, "invalid version accepted");
         rejects ([] { newerVersion ("2.3.0-beta", "2.2.0"); }, "prerelease accepted");
         check (parseChecksums (manifest).version == "2.10.0", "manifest parse");
+        check (parseChecksums (ms3Manifest, Target::museScore3).version == "2.10.0", "MS3 manifest parse");
+        rejects ([] { parseChecksums (manifest, Target::museScore3); }, "MS3 accepted VST3 installer");
+        rejects ([] { parseChecksums (ms3Manifest); }, "VST3 accepted MS3 installer");
         rejects ([] { parseChecksums (manifest + manifest); }, "ambiguous manifest accepted");
         rejects ([] { parseChecksums (abcHash + "  ../bad.exe"); }, "path traversal accepted");
         rejects ([] { parseChecksums (std::string (65537, 'x')); }, "oversized manifest accepted");
@@ -90,7 +94,15 @@ int main (int argc, char**)
                 if (!sink (corrupt ? "bad" : "abc", 3, truncated ? 5 : 3)) throw std::runtime_error ("rejected");
             }
         };
-        Client client ("2.2.0", transport);
+        const auto testRoot = std::filesystem::temp_directory_path () /
+            (L"musesync-updater-test-" + std::to_wstring (GetCurrentProcessId ()) + L"-" +
+             std::to_wstring (GetTickCount64 ()));
+        check (std::filesystem::create_directory (testRoot), "isolated test directory");
+        struct TestDirectory {
+            std::filesystem::path path;
+            ~TestDirectory () { std::error_code error; std::filesystem::remove (path, error); }
+        } testDirectory {testRoot};
+        Client client ("2.2.0", transport, Target::vst3, testRoot);
         failure = true;
         client.check ();
         check (wait (client).phase == Phase::failed, "offline not reported");
@@ -119,12 +131,33 @@ int main (int argc, char**)
         s = wait (client);
         check (s.phase == Phase::ready, "download retry failed");
         cleanDownload (s);
-        Client current ("2.10.0", transport);
+        Client current ("2.10.0", transport, Target::vst3, testRoot);
         current.check ();
         check (wait (current).phase == Phase::current, "latest version misreported");
         current.download ();
         check (current.status ().phase == Phase::current, "current version downloaded unnecessarily");
-        std::puts ("PASS: versions, manifest bounds, trusted HTTPS URLs, hash, retry, cancellation and corruption rejection");
+        bool ms3ManifestRequested = false, ms3InstallerRequested = false;
+        Transport ms3Transport = [&] (const std::wstring& url, const Sink& sink, const std::atomic<bool>&) {
+            if (url == L"https://github.com/Aigooz/MuseSync/releases/latest/download/SHA256SUMS-ms3.txt")
+            {
+                ms3ManifestRequested = true;
+                check (sink (ms3Manifest.data (), ms3Manifest.size (), ms3Manifest.size ()), "MS3 manifest rejected");
+            }
+            else
+            {
+                check (url == L"https://github.com/Aigooz/MuseSync/releases/download/v2.10.0/MuseSync-MuseScore3-Setup-2.10.0-Windows-x64.exe", "wrong MS3 installer URL");
+                ms3InstallerRequested = true;
+                check (sink ("abc", 3, 3), "MS3 installer rejected");
+            }
+        };
+        Client ms3 ("2.2.0", ms3Transport, Target::museScore3, testRoot);
+        ms3.check ();
+        check (wait (ms3).phase == Phase::available && ms3ManifestRequested, "MS3 release check");
+        ms3.download ();
+        s = wait (ms3);
+        check (s.phase == Phase::ready && ms3InstallerRequested, "MS3 installer download");
+        cleanDownload (s);
+        std::puts ("PASS: VST3 and MS3 updates, versions, manifest bounds, URLs, hash, retry and cancellation");
         return 0;
     }
     catch (const std::exception& error) { std::fprintf (stderr, "FAIL: %s\n", error.what ()); return 1; }

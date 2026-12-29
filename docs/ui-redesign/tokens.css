@@ -1,0 +1,133 @@
+/*
+  MuseSync · Quiet Studio — design tokens
+  ------------------------------------------------------------------
+  These mirror the four polarities already stored by ui_theme.h
+  (亮色 / 暗色 / 黑色 / MuseScore). Only the palette + control states
+  change; theme indices, project state and business logic are untouched.
+
+  Rules of the system:
+  - Neutral surfaces carry the hierarchy; controls are borderless by default.
+  - One product accent (accent) for active state / primary action / progress.
+  - One low-area signal colour (signal) for the playhead only.
+  - Numeric values always use tabular figures.
+*/
+
+:root,
+[data-theme="light"] {
+  --canvas: #F3F3F4;
+  --surface: #FFFFFF;
+  --raised: #ECECEE;
+  --inset: #F6F6F7;
+
+  --ink: #191B1D;
+  --ink-2: #565C63;
+  --ink-3: #878D95;
+
+  --line: rgba(23, 25, 27, 0.08);
+  --line-2: rgba(23, 25, 27, 0.15);
+
+  --accent: #0F6B5E;
+  --accent-hover: #0C594E;
+  --accent-soft: rgba(15, 107, 94, 0.09);
+  --on-accent: #FFFFFF;
+
+  --signal: #B85348;        /* playhead (softened, low area) */
+  --signal-soft: rgba(184, 83, 72, 0.12);
+  --good: #2F7D5B;          /* reserved; connection dot now uses --accent */
+
+  --wave: #4B5057;
+  --wave-2: #8A9099;
+
+  --radius-control: 8px;
+  --radius-card: 10px;
+  --radius-panel: 12px;
+}
+
+[data-theme="dark"] {
+  --canvas: #17181A;
+  --surface: #1E2023;
+  --raised: #272A2E;
+  --inset: #171A1B;
+
+  --ink: #F1F2F3;
+  --ink-2: #A7ADB4;
+  --ink-3: #767C84;
+
+  --line: rgba(255, 255, 255, 0.09);
+  --line-2: rgba(255, 255, 255, 0.17);
+
+  --accent: #5FBDAA;
+  --accent-hover: #74C9B8;
+  --accent-soft: rgba(95, 189, 170, 0.15);
+  --on-accent: #082420;
+
+  --signal: #D98D84;
+  --signal-soft: rgba(217, 141, 132, 0.16);
+  --good: #5FBDAA;
+
+  --wave: #B7BEC6;
+  --wave-2: #5B626A;
+}
+
+[data-theme="black"] {
+  --canvas: #000000;
+  --surface: #0E0F10;
+  --raised: #1A1C1E;
+  --inset: #08090A;
+
+  --ink: #F5F5F5;
+  --ink-2: #B4B8BD;
+  --ink-3: #77797E;
+
+  --line: rgba(255, 255, 255, 0.10);
+  --line-2: rgba(255, 255, 255, 0.18);
+
+  --accent: #6FC6B3;
+  --accent-hover: #86D2C1;
+  --accent-soft: rgba(111, 198, 179, 0.16);
+  --on-accent: #06201B;
+
+  --signal: #DF9B92;
+  --signal-soft: rgba(223, 155, 146, 0.18);
+  --good: #6FC6B3;
+
+  --wave: #C2C8CE;
+  --wave-2: #5F656C;
+}
+
+/* Follows MuseScore's own light chrome; keeps a single calm blue accent. */
+[data-theme="musescore"] {
+  --canvas: #EEEEEE;
+  --surface: #FFFFFF;
+  --raised: #E4E5E7;
+  --inset: #F6F6F7;
+
+  --ink: #232527;
+  --ink-2: #5B6066;
+  --ink-3: #888D93;
+
+  --line: rgba(20, 22, 24, 0.09);
+  --line-2: rgba(20, 22, 24, 0.16);
+
+  --accent: #1B6FA8;
+  --accent-hover: #175E8F;
+  --accent-soft: rgba(27, 111, 168, 0.09);
+  --on-accent: #FFFFFF;
+
+  --signal: #B85348;
+  --signal-soft: rgba(184, 83, 72, 0.12);
+  --good: #2F7D5B;
+
+  --wave: #4B5057;
+  --wave-2: #8A9099;
+}
+
+/*
+  Type + numeric shorthand used by any web surface that reuses these tokens.
+  The native GDI panel should route the same values through m_fontMono for
+  every numeric field so digits stay vertically aligned.
+*/
+.ms-numeric {
+  font-variant-numeric: tabular-nums lining-nums;
+  font-feature-settings: "tnum" 1, "lnum" 1;
+}

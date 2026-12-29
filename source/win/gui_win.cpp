@@ -20,6 +20,9 @@
 #include "video_timeline.h"
 #include "updater.h"
 #include "video_view.h"
+#if defined(MUSESYNC_MS3_BRIDGE)
+#include "ms3_backend.h"
+#endif
 
 #include <windows.h>
 #include <windowsx.h>
@@ -27,6 +30,7 @@
 #include <commdlg.h>
 #include <shellapi.h>
 #include <objbase.h>
+#include <shlobj.h>
 
 #include <algorithm>
 #include <cmath>
@@ -105,6 +109,94 @@ const double kDivergenceWarnSec = 0.25;
 const DWORD kFollowFailWindowMs = 3000;
 const DWORD kFollowFailLogGapMs  = 5000;
 
+//---- 桥接读取失败的宽限期 ----------------------------------------------------
+// MuseScore 3 的桥接插件用 FileIO.write() 落盘，那是「先截断、再写入」，
+// 写入的那一瞬间文件是空的。读取方撞上这个窗口就会读到空快照（5ms 采样实测
+// 3889 次里出现 1 次）。以前一次失败就清空谱面元数据，网格立刻退回默认值，
+// 呈现为「速度/小节/拍号乱跳」。给一个宽限期，只有桥接真的停止发布才清。
+const DWORD  kBridgeGraceMs = 4000;
+// A stopped-score selection only changes when the user clicks the score.
+// Reading it below the UI tick is enough for the video path and avoids four
+// redundant file opens per second during normal playback.
+const DWORD  kVideoSelectionReadIntervalMs = 250;
+
+// The visible bar layout changes only with the grid, the viewport, or a user
+// clock toggle. Cache it for the many playback repaints over an unchanged view.
+struct BarLayoutCache
+{
+    bool valid = false;
+    float bpm = 0.0f;
+    int beats = 0;
+    int denominator = 0;
+    std::shared_ptr<const std::vector<ap::TimeSigChange>> changes;
+    std::shared_ptr<const std::vector<ap::MeasureOverride>> measures;
+    std::shared_ptr<const std::vector<ap::TempoChange>> tempos;
+    std::vector<ap::TimeSigChange> ownedChanges;
+    std::vector<ap::MeasureOverride> ownedMeasures;
+    std::vector<ap::TempoChange> ownedTempos;
+    double viewStart = 0.0;
+    double viewSpan = 0.0;
+    double offset = 0.0;
+    std::vector<ap::BarMark> bars;
+    const std::vector<ap::TimeSigChange>& effectiveChanges () const
+    {
+        return changes ? *changes : ownedChanges;
+    }
+    const std::vector<ap::MeasureOverride>& effectiveMeasures () const
+    {
+        return measures ? *measures : ownedMeasures;
+    }
+    const std::vector<ap::TempoChange>& effectiveTempos () const
+    {
+        return tempos ? *tempos : ownedTempos;
+    }
+};
+
+bool sameBarGrid (const BarLayoutCache& cache, const ap::GridMetadata& grid)
+{
+    const auto& changes = grid.effectiveChanges ();
+    const auto& measures = grid.effectiveMeasures ();
+    const auto& tempos = grid.effectiveTempos ();
+    if (cache.changes && cache.changes == grid.sharedChanges &&
+        cache.measures && cache.measures == grid.sharedMeasures &&
+        cache.tempos && cache.tempos == grid.sharedTempos)
+        return cache.bpm == grid.bpm && cache.beats == grid.beats &&
+            cache.denominator == grid.denominator;
+    const auto& cachedChanges = cache.effectiveChanges ();
+    const auto& cachedMeasures = cache.effectiveMeasures ();
+    const auto& cachedTempos = cache.effectiveTempos ();
+    if (cache.bpm != grid.bpm || cache.beats != grid.beats ||
+        cache.denominator != grid.denominator ||
+        cachedChanges.size () != changes.size () ||
+        cachedMeasures.size () != measures.size () ||
+        cachedTempos.size () != tempos.size ())
+        return false;
+
+    for (size_t i = 0; i < changes.size (); ++i)
+    {
+        const auto& a = cachedChanges[i];
+        const auto& b = changes[i];
+        if (a.bar != b.bar || a.beats != b.beats || a.denom != b.denom)
+            return false;
+    }
+    for (size_t i = 0; i < measures.size (); ++i)
+    {
+        const auto& a = cachedMeasures[i];
+        const auto& b = measures[i];
+        if (a.bar != b.bar || a.quarters != b.quarters ||
+            a.number != b.number || a.readoutDenom != b.readoutDenom)
+            return false;
+    }
+    for (size_t i = 0; i < tempos.size (); ++i)
+    {
+        const auto& a = cachedTempos[i];
+        const auto& b = tempos[i];
+        if (a.quarter != b.quarter || a.bpm != b.bpm)
+            return false;
+    }
+    return true;
+}
+
 //---- 视野自动跟随（与 macOS 端同一套规则，见 followPlayheadTo）--------------
 // ① 用户手动操作（拖波形 / 缩放 / 滚轮 / 点缩放按钮）后暂停跟随 2 秒；
 // ② 播放头远在画面之外（超一整个屏）→ 不追，绝不把用户的视野抢回来；
@@ -125,6 +217,93 @@ const double kDefaultViewSpanSec = 8.0;
 // 会把音频线程饿到出 crackle/变调。这里把「鼠标驱动的重绘」限到 ~28fps，
 // 剩下的交给 50ms 的界面定时器兜底。
 const DWORD kDragPaintGapMs = 36;
+
+constexpr wchar_t kMs3SettingsFile[] = L"MuseSync-MuseScore3.ini";
+
+std::wstring ms3SettingsPath ()
+{
+#if defined(MUSESYNC_MS3_BRIDGE)
+    PWSTR localAppData = nullptr;
+    if (SUCCEEDED (::SHGetKnownFolderPath (FOLDERID_LocalAppData, 0, nullptr, &localAppData)) &&
+        localAppData)
+    {
+        std::wstring path (localAppData);
+        ::CoTaskMemFree (localAppData);
+        path += L"\\MuseSync\\";
+        ::CreateDirectoryW (path.c_str (), nullptr);
+        path += kMs3SettingsFile;
+        return path;
+    }
+#endif
+    return {};
+}
+
+#if defined(MUSESYNC_MS3_BRIDGE)
+void saveMs3BackendSettings (const ap::PlugView::Backend& backend)
+{
+    const std::wstring ini = ms3SettingsPath ();
+    if (ini.empty ()) return;
+    auto writeFloat = [&ini] (const wchar_t* key, double value) {
+        wchar_t text[64] {};
+        std::swprintf (text, 64, L"%.9g", value);
+        ::WritePrivateProfileStringW (L"Parameters", key, text, ini.c_str ());
+    };
+    auto writeInt = [&ini] (const wchar_t* key, int value) {
+        const std::wstring text = std::to_wstring (value);
+        ::WritePrivateProfileStringW (L"Parameters", key, text.c_str (), ini.c_str ());
+    };
+    writeInt (L"Theme", backend.theme ());
+    writeInt (L"FollowScore", backend.followScore () ? 1 : 0);
+    writeFloat (L"GridBPM", backend.gridBPM ());
+    writeInt (L"GridBeats", backend.gridBeatsPerBar ());
+    writeInt (L"GridDenominator", backend.gridBeatDenominator ());
+    writeFloat (L"Volume", backend.volume ());
+    writeFloat (L"OffsetMs", backend.offsetSec () * 1000.0);
+    writeInt (L"Semitones", backend.semitones ());
+    writeInt (L"Cents", backend.cents ());
+    double start = 0.0, span = 0.0;
+    backend.getViewState (start, span);
+    writeFloat (L"ViewStart", start);
+    writeFloat (L"ViewSpan", span);
+}
+
+void loadMs3BackendSettings (ap::PlugView::Backend& backend)
+{
+    const std::wstring ini = ms3SettingsPath ();
+    if (ini.empty ()) return;
+    auto readInt = [&ini] (const wchar_t* key, int fallback) {
+        return static_cast<int> (::GetPrivateProfileIntW (
+            L"Parameters", key, fallback, ini.c_str ()));
+    };
+    auto readFloat = [&ini] (const wchar_t* key, double fallback) {
+        wchar_t text[64] {};
+        const DWORD length = ::GetPrivateProfileStringW (L"Parameters", key, L"",
+                                                          text, 64, ini.c_str ());
+        if (!length) return fallback;
+        wchar_t* end = nullptr;
+        const double value = std::wcstod (text, &end);
+        return end != text && std::isfinite (value) ? value : fallback;
+    };
+    backend.setTheme (readInt (L"Theme", ap::ui::defaultTheme));
+    backend.setFollowScore (readInt (L"FollowScore", 1) != 0);
+    backend.setGridBPM (static_cast<float> (readFloat (L"GridBPM", 0.0)));
+    backend.setGridBeatsPerBar (readInt (L"GridBeats", 4));
+    backend.setGridBeatDenominator (readInt (L"GridDenominator", 4));
+    backend.setVolume (static_cast<float> (readFloat (L"Volume", 1.0)));
+    backend.setOffsetSec (static_cast<float> (
+        std::clamp (readFloat (L"OffsetMs", 0.0), -3600000.0, 3600000.0) / 1000.0));
+    backend.setSemitones (readInt (L"Semitones", 0));
+    backend.setCents (readInt (L"Cents", 0));
+    const double start = readFloat (L"ViewStart", 0.0);
+    const double span = readFloat (L"ViewSpan", 0.0);
+    if (span > 0.0 && start >= 0.0 && std::isfinite (start) &&
+        std::isfinite (span) && span <= 86400.0)
+        backend.setViewState (start, span);
+}
+#else
+void saveMs3BackendSettings (const ap::PlugView::Backend&) {}
+void loadMs3BackendSettings (ap::PlugView::Backend&) {}
+#endif
 
 // 控件 ID
 enum : int
@@ -784,7 +963,13 @@ private:
     //    「？帮助」看起来像没反应。改成「隐藏所有控件 + 父窗口整块自绘」后，
     //    层级问题从根上不存在（Linux 端一直是这么做的）。
     bool m_helpVisible = false;
+#if defined(MUSESYNC_MS3_BRIDGE)
+    updates::Client m_updater {MUSETONE_VERSION, updates::httpsGet, updates::Target::museScore3};
+#else
     updates::Client m_updater {MUSETONE_VERSION};
+#endif
+    // This omits the player's lazy device start/render below, so onEditorTimer
+    // invokes a render-free transport-only backend pass.
     updates::Status m_updateStatus;
     HWND m_updateCheck = nullptr, m_updateAction = nullptr;
     bool m_autoUpdateChecked = false;
@@ -833,6 +1018,15 @@ private:
     int   m_tsBoxW = 0;   ///< 拍号条方块宽（按 "12/16" 实测；createFonts 里算）
     HBRUSH m_bgBrush = nullptr;
     HBRUSH m_inputBrush = nullptr;
+    HBRUSH m_ruleBrush = nullptr;
+    HBRUSH m_softRuleBrush = nullptr;
+    HBRUSH m_surfaceBrush = nullptr;
+    HBRUSH m_accentBrush = nullptr;
+    HBRUSH m_accentDarkBrush = nullptr;
+    HBRUSH m_accentSoftBrush = nullptr;
+    HBRUSH m_oliveBrush = nullptr;
+    HPEN m_rulePen = nullptr;
+    HPEN m_softRulePen = nullptr;
     int m_theme = -1;
     COLORREF kPaper, kSurface, kInk, kMuted, kRule, kSoftRule;
     COLORREF kAccent, kAccentDark, kAccentSoft, kOlive;
@@ -841,11 +1035,15 @@ private:
     std::string m_scoreSnapshot;
     std::string m_scoreSession;
     DWORD m_lastScoreCheck = 0;
+    /// Last time the bridge file was successfully decoded. A single failed read
+    /// is a torn write, not a disconnect, so clearing waits out this grace.
+    DWORD m_lastBridgeOkTick = 0;
 
     PlugView* m_owner = nullptr;      ///< 宿主侧回调（DPI 变化时请求改窗口尺寸）
 
     double m_viewStart = 0.0;   ///< 视野起点（秒）
     double m_viewSpan = 8.0;    ///< 视野跨度（秒）
+    mutable BarLayoutCache m_barCache;
 
     //---- 视野状态回存（关掉编辑器再打开要恢复到同一段视野）----
     // 视图窗口每次打开都是新建的，视野得存在后端（Processor）里；onTimer 里发现
@@ -872,7 +1070,9 @@ private:
     double m_lastVideoOffsetSec = 0.0;
     bool m_lastVideoPlaying = false;
     bool m_videoSyncInitialized = false;
-    VideoTimeline m_videoTimeline;
+    DWORD m_videoSelectionReadTick = 0;
+    bool m_videoSelectionValid = false;
+    double m_videoSelectionSeconds = 0.0;
     double m_videoScoreSec = 0.0;
 
     //---- 高 DPI ----
@@ -1076,6 +1276,16 @@ void WinView::onDpiChanged ()
 
     m_scale  = s;
     g_uiScale = s;
+    // The grid pens are pixel-width objects; recreate them so hairlines stay
+    // one physical pixel crisp after crossing a DPI boundary.
+    for (HPEN* pen : {&m_rulePen, &m_softRulePen})
+    {
+        if (*pen) ::DeleteObject (*pen);
+        *pen = nullptr;
+    }
+    m_rulePen = ::CreatePen (PS_SOLID, std::max (1, px (1)), kRule);
+    m_softRulePen = ::CreatePen (PS_DOT, 1, kSoftRule);
+    m_barCache.valid = false;
 
     // 逻辑尺寸（用户选的宽高）不变，物理尺寸按新 DPI 重算 ——
     // 跨屏拖动不该把用户拖好的窗口宽度改掉，只是整体放大。
@@ -1112,6 +1322,7 @@ void WinView::onDpiChanged ()
 bool WinView::create (HWND parent, int w, int h)
 {
     ensureClasses ();
+    if (m_backend) loadMs3BackendSettings (*m_backend);
 
     // 先定缩放系数：后面所有尺寸（窗口、控件、字号、波形区）都按它放大。
     m_scale  = uiScaleFor (parent);
@@ -1310,6 +1521,8 @@ bool WinView::create (HWND parent, int w, int h)
 void WinView::destroy ()
 {
     m_destroying = true;
+    m_barCache.valid = false;
+    if (m_backend) saveMs3BackendSettings (*m_backend);
     if (m_hwnd) ::KillTimer (m_hwnd, IDC_TIMER_UI);
     m_updater.stop ();
     if (m_videoView)
@@ -1336,6 +1549,7 @@ void WinView::destroy ()
         ::DestroyWindow (m_hwnd);    // 所有子控件随之销毁
         m_hwnd = nullptr;
     }
+    m_barCache.valid = false;
     m_wave = nullptr;
     m_offsetZero = nullptr;
     m_offsetEdit = m_offsetDown = m_offsetUp = nullptr;
@@ -1351,12 +1565,18 @@ void WinView::destroy ()
     }
     m_memW = m_memH = 0;
     deleteFonts ();
-    if (m_bgBrush)
-        ::DeleteObject (m_bgBrush);
-    m_bgBrush = nullptr;
-    if (m_inputBrush)
-        ::DeleteObject (m_inputBrush);
-    m_inputBrush = nullptr;
+    for (HBRUSH* brush : {&m_bgBrush, &m_inputBrush, &m_ruleBrush,
+                          &m_softRuleBrush, &m_surfaceBrush, &m_accentBrush,
+                          &m_accentDarkBrush, &m_accentSoftBrush, &m_oliveBrush})
+    {
+        if (*brush) ::DeleteObject (*brush);
+        *brush = nullptr;
+    }
+    for (HPEN* pen : {&m_rulePen, &m_softRulePen})
+    {
+        if (*pen) ::DeleteObject (*pen);
+        *pen = nullptr;
+    }
 }
 
 void WinView::applyPanelSize (int w, int h, bool updateDesign)
@@ -1517,16 +1737,14 @@ void WinView::paintChrome (HDC dc)
     RECT client = {};
     ::GetClientRect (m_hwnd, &client);
 
-    HBRUSH bg = ::CreateSolidBrush (kPaper);
-    ::FillRect (dc, &client, bg);
-    ::DeleteObject (bg);
+    ::FillRect (dc, &client, m_bgBrush);
 
     const auto& l = m_layout;
     auto line = [&] (int x, int y, int x2, int y2) {
         ::MoveToEx (dc, px (x), px (y), nullptr);
         ::LineTo (dc, px (x2), px (y2));
     };
-    HPEN rule = ::CreatePen (PS_SOLID, std::max (1, px (1)), kSoftRule);
+    HPEN rule = m_rulePen;
     HGDIOBJ oldPen = ::SelectObject (dc, rule);
     line (20, 60, l.width - 20, 60);
     line (144, 16, 144, 46);
@@ -1534,17 +1752,14 @@ void WinView::paintChrome (HDC dc)
     line (l.pitch.x - 16, l.sync.y + 4, l.pitch.x - 16, l.sync.bottom ());
 
     // The full input frame belongs to the parent; edit children only paint the value.
-    HPEN inputRule = ::CreatePen (PS_SOLID, std::max (1, px (1)), kRule);
+    HPEN inputRule = m_rulePen;
     ::SelectObject (dc, inputRule);
-    HBRUSH input = ::CreateSolidBrush (kSurface);
+    HBRUSH input = m_surfaceBrush;
     HGDIOBJ oldBrush = ::SelectObject (dc, input);
     for (const ui::Rect r : { l.bpm, l.semitone, l.cents, l.offset })
         ::RoundRect (dc, px (r.x), px (r.y), px (r.right ()), px (r.bottom ()), px (6), px (6));
     ::SelectObject (dc, oldBrush);
-    ::DeleteObject (input);
     ::SelectObject (dc, oldPen);
-    ::DeleteObject (inputRule);
-    ::DeleteObject (rule);
 
     auto text = [&] (const std::wstring& value, ui::Rect box, HFONT font,
                      COLORREF color, UINT align = DT_LEFT) {
@@ -1557,13 +1772,12 @@ void WinView::paintChrome (HDC dc)
     ::SetBkMode (dc, TRANSPARENT);
     text (L"MuseSync", {20, 18, 116, 28}, m_fontBold, kInk);
     text (m_fileText, l.file, m_font, kInk);
-    HBRUSH status = ::CreateSolidBrush (m_backend && m_backend->hostTimeline ().playing ? kAccent : kMuted);
-    HGDIOBJ previousBrush = ::SelectObject (dc, status);
+    const bool hostPlaying = m_backend && m_backend->hostTimeline ().playing;
+    HGDIOBJ previousBrush = ::SelectObject (dc, hostPlaying ? m_accentBrush : m_ruleBrush);
     HGDIOBJ previousPen = ::SelectObject (dc, ::GetStockObject (NULL_PEN));
     ::Ellipse (dc, px (l.transport.x), px (l.transport.y + 7), px (l.transport.x + 5), px (l.transport.y + 12));
     ::SelectObject (dc, previousPen);
     ::SelectObject (dc, previousBrush);
-    ::DeleteObject (status);
     text (m_transportText, {l.transport.x + 12, l.transport.y, l.transport.w - 12, l.transport.h}, m_fontSmall, kMuted);
     text (m_timeText, l.time, m_fontMono, kMuted);
     auto positionBox = l.musicalPosition;
@@ -1856,9 +2070,7 @@ void WinView::paint (HDC target, const RECT& rc)
     HBITMAP oldBmp = reinterpret_cast<HBITMAP> (::SelectObject (dc, m_memBmp));
 
     RECT full = { 0, 0, W, H };
-    HBRUSH bg = ::CreateSolidBrush (kSurface);
-    ::FillRect (dc, &full, bg);
-    ::DeleteObject (bg);
+    ::FillRect (dc, &full, m_surfaceBrush);
 
     if (m_backend && !m_backend->hasAudio ())
     {
@@ -1886,9 +2098,7 @@ void WinView::paint (HDC target, const RECT& rc)
             if (x > 0)
             {
                 RECT shade = {0, waveTop, std::min (x, W), H};
-                HBRUSH brush = ::CreateSolidBrush (kAccentSoft);
-                ::FillRect (dc, &shade, brush);
-                ::DeleteObject (brush);
+                ::FillRect (dc, &shade, m_accentSoftBrush);
             }
         }
         // ---- 波形 ----
@@ -1927,8 +2137,8 @@ void WinView::paint (HDC target, const RECT& rc)
         {
             // ⚠️ PS_DOT / PS_DASH 只支持宽度 1（几何画笔限制），所以拍线不跟着放大，
             // 小节线是实线、可以放大。这样高 DPI 下小节线更醒目，层次反而更清楚。
-            HPEN barPen  = ::CreatePen (PS_SOLID, std::max (1, px (1)), kRule);
-            HPEN beatPen = ::CreatePen (PS_DOT,   1, kSoftRule);
+            HPEN barPen  = m_rulePen;
+            HPEN beatPen = m_softRulePen;
             HPEN prevPen = reinterpret_cast<HPEN> (::SelectObject (dc, barPen));
             ::SetBkMode (dc, TRANSPARENT);
 
@@ -1967,8 +2177,6 @@ void WinView::paint (HDC target, const RECT& rc)
             }
 
             ::SelectObject (dc, prevPen);
-            ::DeleteObject (barPen);
-            ::DeleteObject (beatPen);
         }
 
         // 小节号：独立开关，不依赖网格线。
@@ -2012,10 +2220,8 @@ void WinView::paint (HDC target, const RECT& rc)
                 ::LineTo (dc, x, H);
                 ::SelectObject (dc, op);
                 ::DeleteObject (p);
-                HBRUSH marker = ::CreateSolidBrush (kOlive);
                 RECT flag {std::max (0, x - px (4)), H - px (7), std::min (W, x + px (5)), H};
-                ::FillRect (dc, &flag, marker);
-                ::DeleteObject (marker);
+                ::FillRect (dc, &flag, m_oliveBrush);
             }
         }
 
@@ -2031,13 +2237,11 @@ void WinView::paint (HDC target, const RECT& rc)
                 ::SelectObject (dc, op);
                 ::DeleteObject (p);
                 POINT points[] = {{x - px (5), waveTop}, {x + px (5), waveTop}, {x, waveTop + px (7)}};
-                HBRUSH marker = ::CreateSolidBrush (kAccentDark);
-                HGDIOBJ previousBrush = ::SelectObject (dc, marker);
+                    HGDIOBJ previousBrush = ::SelectObject (dc, m_accentDarkBrush);
                 HGDIOBJ previousPen = ::SelectObject (dc, ::GetStockObject (NULL_PEN));
                 ::Polygon (dc, points, 3);
                 ::SelectObject (dc, previousPen);
                 ::SelectObject (dc, previousBrush);
-                ::DeleteObject (marker);
             }
         }
 
@@ -2076,9 +2280,7 @@ void WinView::paint (HDC target, const RECT& rc)
                     RECT box = { W - sz.cx - px (16), waveTop + px (4),
                                  W - px (4), waveTop + px (4) + sz.cy + px (6) };
                     if (box.left < 0) box.left = 0;
-                    HBRUSH bw = ::CreateSolidBrush (kAccentDark);
-                    ::FillRect (dc, &box, bw);
-                    ::DeleteObject (bw);
+                    ::FillRect (dc, &box, m_accentDarkBrush);
 
                     ::SetTextColor (dc, RGB (255, 255, 255));
                     RECT tr = box;
@@ -2113,9 +2315,16 @@ void WinView::setCollapsed (bool collapsed)
         // Only hide an owned editor dialog, never the application's main window.
         wchar_t title[128] {};
         ::GetWindowTextW (root, title, 128);
-        m_editorShell = root != m_hwnd && (::GetWindow (root, GW_OWNER) ||
-                                          (std::wcscmp (title, L"MuseSync") == 0 ||
-                                           std::wcscmp (title, L"MuseTone") == 0)) ? root : nullptr;
+        // The standalone MuseScore 3 player is the root. It deliberately
+        // hides this editor and keeps the floating strip, just as the VST host
+        // hides its editor dialog. Do not hide unrelated application windows.
+        wchar_t className[128] {};
+        if (root) ::GetClassNameW (root, className, 128);
+        m_editorShell = root != m_hwnd &&
+            (::GetWindow (root, GW_OWNER) ||
+             std::wcscmp (className, L"MuseSyncMs3Player") == 0 ||
+             std::wcscmp (title, L"MuseSync") == 0 ||
+             std::wcscmp (title, L"MuseTone") == 0) ? root : nullptr;
         if (!m_floating)
         {
             HWND owner = m_editorShell ? ::GetWindow (m_editorShell, GW_OWNER) : root;
@@ -2589,13 +2798,49 @@ void WinView::rebuildBars (std::vector<ap::BarMark>& out) const
         return;
 
     const auto grid = ap::resolveGridMetadata (*m_backend);
+    const double offset = static_cast<double> (m_backend->offsetSec ());
+    if (m_barCache.valid && sameBarGrid (m_barCache, grid) &&
+        m_barCache.viewStart == m_viewStart &&
+        m_barCache.viewSpan == m_viewSpan &&
+        m_barCache.offset == offset)
+    {
+        out = m_barCache.bars;
+        return;
+    }
 
     // 逐小节推进（拍号变化处每小节长度不同）—— 算法在 gui.h，三端共用同一份
     ap::buildBars (m_viewStart, m_viewStart + m_viewSpan,
-                   static_cast<double> (m_backend->offsetSec ()),
+                   offset,
                    60.0 / static_cast<double> (grid.bpm),
                    grid.beats, grid.denominator,
-                   grid.changes, out, grid.measures, grid.tempos);
+                   grid.effectiveChanges (), out, grid.effectiveMeasures (),
+                   grid.effectiveTempos ());
+    m_barCache.valid = true;
+    m_barCache.bpm = grid.bpm;
+    m_barCache.beats = grid.beats;
+    m_barCache.denominator = grid.denominator;
+    if (grid.sharedChanges && grid.sharedMeasures && grid.sharedTempos)
+    {
+        m_barCache.changes = grid.sharedChanges;
+        m_barCache.measures = grid.sharedMeasures;
+        m_barCache.tempos = grid.sharedTempos;
+        m_barCache.ownedChanges.clear ();
+        m_barCache.ownedMeasures.clear ();
+        m_barCache.ownedTempos.clear ();
+    }
+    else
+    {
+        m_barCache.changes.reset ();
+        m_barCache.measures.reset ();
+        m_barCache.tempos.reset ();
+        m_barCache.ownedChanges = grid.effectiveChanges ();
+        m_barCache.ownedMeasures = grid.effectiveMeasures ();
+        m_barCache.ownedTempos = grid.effectiveTempos ();
+    }
+    m_barCache.viewStart = m_viewStart;
+    m_barCache.viewSpan = m_viewSpan;
+    m_barCache.offset = offset;
+    m_barCache.bars = out;
 }
 
 std::vector<TsStripBox> WinView::tsStripBoxes () const
@@ -2642,23 +2887,17 @@ void WinView::drawTimeSigStrip (HDC dc, const std::vector<TsStripBox>& boxes)
     const int stripH = px (kTsStripH);
 
     RECT band = { 0, 0, m_waveW, stripH };
-    HBRUSH bg = ::CreateSolidBrush (kSurface);
-    ::FillRect (dc, &band, bg);
-    ::DeleteObject (bg);
+    ::FillRect (dc, &band, m_surfaceBrush);
 
     RECT sep = { 0, stripH - std::max (1, px (1)), m_waveW, stripH };
-    HBRUSH sp = ::CreateSolidBrush (kRule);
-    ::FillRect (dc, &sep, sp);
-    ::DeleteObject (sp);
+    ::FillRect (dc, &sep, m_ruleBrush);
 
     ::SetBkMode (dc, TRANSPARENT);
     ::SelectObject (dc, m_fontSmall);
 
     for (const TsStripBox& b : boxes)
     {
-        HBRUSH br = ::CreateSolidBrush (b.changed ? kAccent : kSoftRule);
-        ::FillRect (dc, &b.rc, br);
-        ::DeleteObject (br);
+        ::FillRect (dc, &b.rc, b.changed ? m_accentBrush : m_softRuleBrush);
 
         ::SetTextColor (dc, b.changed ? RGB (255, 250, 245) : kMuted);
         wchar_t label[32];
@@ -2738,7 +2977,10 @@ void WinView::closeTimeSigPopup ()
 void WinView::applyTimeSigChange (int bar, int beats, int denom)
 {
     if (!m_backend)
+    {
+        if (m_backend) m_backend->endHostFrame ();
         return;
+    }
 
     // 「设成跟继承值一样」= 这一小节其实没有变化 → 直接取消变化点，
     // 免得留下一个橙色方块却毫无几何作用。
@@ -3216,6 +3458,7 @@ void WinView::onTimer ()
         return;
 
     if (m_theme != m_backend->theme ()) applyTheme (m_backend->theme ());
+    if (m_backend) m_backend->beginHostFrame ();
     const DWORD tick = ::GetTickCount ();
     if (tick - m_lastScoreCheck >= 1000)
     {
@@ -3224,6 +3467,10 @@ void WinView::onTimer ()
     }
 
     const PlugView::Backend::HostTimeline tl = m_backend->hostTimeline ();
+    // The standalone player uses this as its only normal follow clock. Calling
+    // after hostTimeline() lets both follow and endpoint state reuse the same
+    // cached sample; m_owner is null in the VST3 host.
+    if (m_owner) m_owner->notifyHostFrame ();
     syncVideoToTimeline (false);
     const double audioNow = m_backend->positionSec ();
     const double durNow   = m_backend->durationSec ();
@@ -3324,6 +3571,7 @@ void WinView::onTimer ()
         m_pushedViewSpan  = m_viewSpan;
         m_backend->setViewState (m_viewStart, m_viewSpan);
     }
+    if (m_backend) m_backend->endHostFrame ();
 }
 
 void WinView::syncVideoToTimeline (bool force)
@@ -3331,13 +3579,13 @@ void WinView::syncVideoToTimeline (bool force)
     if (!m_videoView || !m_backend) return;
     const auto timeline = m_backend->hostTimeline ();
     const double offset = static_cast<double> (m_backend->offsetSec ());
-    double selectionSeconds = 0.0;
-    const bool selectionValid = ap::readScoreSelection (
-        m_scoreSession, ap::scoreBridgeNowMs (), selectionSeconds);
-    m_videoScoreSec = m_videoTimeline.update (timeline.playheadSec, timeline.playheadValid,
-        timeline.playing, selectionValid, selectionSeconds);
-    const double videoSeconds = m_videoScoreSec + offset;
     const DWORD now = ::GetTickCount ();
+    // The backend already owns the sole selection reader/state machine and has
+    // merged the stopped selection into playheadSec. Running VideoTimeline a
+    // second time here would reinterpret an already-final coordinate and make
+    // video/audio disagree after rapid pauses and seeks.
+    m_videoScoreSec = timeline.playheadSec;
+    const double videoSeconds = m_videoScoreSec + offset;
     const bool initialized = m_videoSyncInitialized;
     const bool offsetChanged = initialized && std::fabs (offset - m_lastVideoOffsetSec) > 1e-4;
     const double elapsed = initialized ?
@@ -3426,7 +3674,7 @@ void WinView::refreshLabels ()
             detected = L"素材 BPM · 音轨分析失败";
     }
     update (m_detectedTempoText, detected, m_layout.detectedTempo);
-    if (m_tempoResult != tempo || m_backend->hostTimeline ().playing || m_tempoPosition != position)
+    if (m_tempoResult != tempo || m_tempoPosition != position)
     {
         const auto r = m_layout.tempoMap;
         RECT area {px (r.x), px (r.y), px (r.right ()), px (r.bottom ())};
@@ -3472,7 +3720,10 @@ void WinView::refreshLabels ()
     update (m_musicalText, numeric, m_layout.musicalPosition);
     double scoreBpm = 0;
     if (tl.scoreTempoValid)
-        scoreBpm = ap::TempoTimeline (tl.scoreBpm, tl.scoreTempos).bpmAtSeconds (scorePosition);
+    {
+        const auto& tempos = tl.effectiveTempos ();
+        scoreBpm = ap::TempoTimeline (tl.scoreBpm, tempos).bpmAtSeconds (scorePosition);
+    }
     else if (tl.tempoValid)
         scoreBpm = tl.bpm;
     if (scoreBpm > 0 && std::isfinite (scoreBpm))
@@ -3533,10 +3784,30 @@ void WinView::applyTheme (int theme)
     kRule = color (t.rule); kSoftRule = color (t.softRule);
     kAccent = color (t.accent); kAccentSoft = color (t.accentSoft);
     kAccentDark = color (t.audioHead); kOlive = color (t.scoreHead);
-    if (m_bgBrush) ::DeleteObject (m_bgBrush);
-    if (m_inputBrush) ::DeleteObject (m_inputBrush);
+    for (HBRUSH* brush : {&m_bgBrush, &m_inputBrush, &m_ruleBrush,
+                          &m_softRuleBrush, &m_surfaceBrush, &m_accentBrush,
+                          &m_accentDarkBrush, &m_accentSoftBrush, &m_oliveBrush})
+    {
+        if (*brush) ::DeleteObject (*brush);
+        *brush = nullptr;
+    }
+    for (HPEN* pen : {&m_rulePen, &m_softRulePen})
+    {
+        if (*pen) ::DeleteObject (*pen);
+        *pen = nullptr;
+    }
     m_bgBrush = ::CreateSolidBrush (kPaper);
     m_inputBrush = ::CreateSolidBrush (kSurface);
+    m_ruleBrush = ::CreateSolidBrush (kRule);
+    m_softRuleBrush = ::CreateSolidBrush (kSoftRule);
+    m_surfaceBrush = ::CreateSolidBrush (kSurface);
+    m_accentBrush = ::CreateSolidBrush (kAccent);
+    m_accentDarkBrush = ::CreateSolidBrush (kAccentDark);
+    m_accentSoftBrush = ::CreateSolidBrush (kAccentSoft);
+    m_oliveBrush = ::CreateSolidBrush (kOlive);
+    m_rulePen = ::CreatePen (PS_SOLID, std::max (1, px (1)), kRule);
+    m_softRulePen = ::CreatePen (PS_DOT, 1, kSoftRule);
+    m_barCache.valid = false;
     m_lastPaintKey = 1.0e30;
     if (m_hwnd) ::RedrawWindow (m_hwnd, nullptr, nullptr,
                                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
@@ -3590,6 +3861,47 @@ void WinView::showThemeMenu ()
 void WinView::syncCurrentScore (bool showStatus)
 {
     if (!m_backend) return;
+#if defined(MUSESYNC_MS3_BRIDGE)
+    // The MuseScore 3 backend already owns the QML bridge reader. Reuse its
+    // current frame instead of reopening the same INI from the UI thread. The
+    // generic path below remains unchanged for the MuseScore 4 VST3 build.
+    const auto timeline = m_backend->hostTimeline ();
+    const bool connected = timeline.bridgeConnected;
+    if (connected && timeline.bridgeSession != m_scoreSession)
+    {
+        m_scoreSession = timeline.bridgeSession;
+        m_lastPaintKey = 1.0e30;
+    }
+    if (connected)
+    {
+        m_lastBridgeOkTick = ::GetTickCount ();
+    }
+    else if (!m_lastBridgeOkTick ||
+             ::GetTickCount () - m_lastBridgeOkTick > kBridgeGraceMs)
+    {
+        m_backend->clearLiveScoreMetadata ();
+        m_lastBridgeOkTick = 0;
+        m_scoreSession.clear ();
+        m_lastPaintKey = 1.0e30;
+    }
+    // Old manually linked files must not be mistaken for the current project.
+    if (!m_backend->scorePath ().empty ()) m_backend->loadScore ({});
+    const std::string revision = std::to_string (timeline.bridgeMetadataRevision);
+    if (timeline.bridgeMetadataRevision && revision != m_scoreSnapshot)
+    {
+        m_scoreSnapshot = revision;
+        m_lastPaintKey = 1.0e30;
+    }
+    if (!showStatus) return;
+    m_backend->setFollowScore (true);
+    refreshLabels ();
+    requestWaveRepaint (false);
+    if (!connected)
+        ::MessageBoxW (m_hwnd,
+            L"尚未连接当前谱面。请在 MuseScore 的插件管理中启用 MuseSync Bridge，"
+            L"然后从插件菜单运行一次。之后切换工程、修改速度和拍号会自动同步，无需导入或保存谱子。",
+            L"MuseSync", MB_OK | MB_ICONINFORMATION);
+#else
     FILETIME time {};
     ::GetSystemTimeAsFileTime (&time);
     ULARGE_INTEGER stamp {};
@@ -3597,26 +3909,45 @@ void WinView::syncCurrentScore (bool showStatus)
     stamp.HighPart = time.dwHighDateTime;
     const uint64_t nowMs = (stamp.QuadPart - 116444736000000000ULL) / 10000;
     ap::ScoreSyncSnapshot snapshot;
-    std::string raw;
-    const bool connected = ap::readScoreSyncSnapshot (nowMs, snapshot, raw);
-    const std::string session = connected ? snapshot.session : std::string {};
-    if (session != m_scoreSession)
+    const std::string* semanticRevision = nullptr;
+    const bool connected = ap::readScoreSyncSnapshotView (
+        nowMs, snapshot, &semanticRevision);
+    if (connected && snapshot.session != m_scoreSession)
     {
-        m_scoreSession = session;
-        m_videoTimeline = {};
+        m_scoreSession = snapshot.session;
     }
     if (connected)
     {
-        m_backend->setLiveScoreMetadata (snapshot.bpm, snapshot.beats,
-                                         snapshot.denominator, snapshot.timeSigChanges, snapshot.measures, snapshot.tempos);
+        // The bridge cache already owns immutable vectors. Passing pointers
+        // keeps a 1 Hz metadata refresh O(1) on large orchestral scores.
+        m_backend->setLiveScoreMetadataShared (
+            snapshot.bpm, snapshot.beats, snapshot.denominator,
+            snapshot.sharedTimeSigChanges, snapshot.sharedMeasures,
+            snapshot.sharedTempos);
+        m_lastBridgeOkTick = ::GetTickCount ();
     }
-    else m_backend->clearLiveScoreMetadata ();
+    else if (!m_lastBridgeOkTick ||
+             ::GetTickCount () - m_lastBridgeOkTick > kBridgeGraceMs)
+    {
+        // ⚠️ 单次读取失败不能当成「桥接断了」。插件用 FileIO.write() 写文件，
+        //    那是「先截断再写」：写的那一瞬间文件是空的，读的人恰好撞上就会
+        //    读到空快照。真实测到过（5ms 采样里 3889 次出现 1 次）。
+        //    以前这里一次失败就 clearLiveScoreMetadata()，网格立刻退回
+        //    120 BPM 默认值 —— 表现正是「速度、小节、拍号乱跳」，然后下一秒
+        //    又跳回来。改成给一段宽限期：桥接真的不写了才清。
+        m_backend->clearLiveScoreMetadata ();
+        m_lastBridgeOkTick = 0;
+        if (!m_scoreSession.empty ())
+        {
+            m_scoreSession.clear ();
+        }
+    }
     // Old manually linked files must not be mistaken for the current project.
     if (!m_backend->scorePath ().empty ()) m_backend->loadScore ({});
     // Heartbeat timestamps do not invalidate otherwise unchanged waveform pixels.
-    const auto metadataStart = raw.find ('|', 4);
-    const std::string content = metadataStart == std::string::npos ? raw : raw.substr (metadataStart);
-    if (content != m_scoreSnapshot)
+    const std::string& content =
+        semanticRevision ? *semanticRevision : m_scoreSnapshot;
+    if ((connected || !m_lastBridgeOkTick) && content != m_scoreSnapshot)
     {
         m_scoreSnapshot = content;
         m_lastPaintKey = 1.0e30;
@@ -3630,6 +3961,7 @@ void WinView::syncCurrentScore (bool showStatus)
             L"尚未连接当前谱面。请在 MuseScore 的插件管理中启用 MuseSync Bridge，"
             L"然后从插件菜单运行一次。之后切换工程、修改速度和拍号会自动同步，无需导入或保存谱子。",
             L"MuseSync", MB_OK | MB_ICONINFORMATION);
+#endif
 }
 
 // 新载入音频的默认视野：放大到「前几小节」，从起始偏移处开始看，而不是整曲全览
@@ -3787,7 +4119,6 @@ void WinView::loadVideo (const std::wstring& target, bool local)
         });
     }
     m_videoSyncInitialized = false;
-    m_videoTimeline = {};
     syncCurrentScore (false);
     presentMedia ();
     syncVideoToTimeline (true);
@@ -4071,7 +4402,43 @@ void WinView::seekFromAudio (double audioSec)
 {
     if (!m_backend || (!m_videoView && !m_backend->hasAudio ())) return;
     const double scoreSec = std::max (0.0, audioSec - m_backend->offsetSec ());
-    if (!ap::requestScoreSeek (scoreSec, ap::scoreBridgeNowMs ()))
+    // The bridge cannot see the transport, and `play` is a toggle on the host,
+    // so say whether the score is running: only a playing host should be
+    // stopped before the selection moves.
+    const bool hostPlaying = m_backend->hostTimeline ().playing;
+    bool requested = false;
+#if defined(MUSESYNC_MS3_BRIDGE)
+    ap::Ms3Backend::HostSeekResult ms3Result =
+        ap::Ms3Backend::HostSeekResult::BridgeUnavailable;
+    if (auto* ms3 = dynamic_cast<ap::Ms3Backend*> (m_backend))
+    {
+        ms3Result = ms3->requestHostSeek (scoreSec);
+        requested = ms3Result == ap::Ms3Backend::HostSeekResult::Scheduled;
+    }
+#endif
+    // Once the dedicated MS3 backend exists, only an unavailable bridge may
+    // fall back to the generic MS4 command writer. Falling back on cooldown
+    // bypassed the backend's pending/transport/revision state and turned one
+    // drag into duplicated host toggles.
+#if defined(MUSESYNC_MS3_BRIDGE)
+    if (!requested &&
+        ms3Result == ap::Ms3Backend::HostSeekResult::BridgeUnavailable)
+#else
+    if (!requested)
+#endif
+    {
+        // The first seek may be clicked before the one-second bridge metadata
+        // refresh has populated m_scoreSession. In that case the session-bound
+        // overload cannot write a command even though a fresh snapshot exists.
+        // Fall back to the snapshot-reading overload so the first click works.
+        if (!m_scoreSession.empty ())
+            requested = ap::requestScoreSeek (
+                scoreSec, ap::scoreBridgeNowMs (), hostPlaying, m_scoreSession);
+        else
+            requested = ap::requestScoreSeek (
+                scoreSec, ap::scoreBridgeNowMs (), hostPlaying);
+    }
+    if (!requested)
         ::MessageBoxW (m_hwnd,
             L"谱面跳转需要新版 MuseSync Bridge。请重启 MuseScore，再从插件菜单运行 MuseSync Bridge。",
             L"MuseSync", MB_OK | MB_ICONINFORMATION);
@@ -5047,6 +5414,12 @@ void PlugView::requestResizeToPreferred ()
         r.bottom = preferredPanelH ();
     }
     m_frame->resizeView (this, &r);
+}
+
+void PlugView::notifyDpiChanged ()
+{
+    if (m_view)
+        static_cast<WinView*> (m_view)->onDpiChanged ();
 }
 
 tresult PLUGIN_API PlugView::removed ()

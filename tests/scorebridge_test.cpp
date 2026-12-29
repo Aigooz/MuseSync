@@ -20,6 +20,22 @@ int main ()
         double selection = -1;
         check (ap::parseScoreSelection ("MP1|1000|1000-1|12.375", "1000-1", 2000, selection) &&
                selection == 12.375, "paused selection position");
+        ap::ScoreCommandAck ack;
+        check (ap::parseScoreCommandAck ("42-1|ok|720|480|seek@1.500|sel@720", ack) &&
+               ack.status == "ok" && ack.selectedTick == 720 && ack.division == 480,
+               "exact host-selected coordinate acknowledgement");
+        check (ap::parseScoreCommandAck ("42-1|ok|sel@720|ok", ack) &&
+               ack.status == "ok" && ack.selectedTick == -1,
+               "legacy successful seek acknowledgement remains readable");
+        check (ap::parseScoreCommandAck ("42-2|no-selection|seek@1.00|no-selection", ack) &&
+               ack.status == "no-selection", "failed seek acknowledgement");
+        check (ap::parseScoreCommandAck ("42-3|score-changed", ack) &&
+               ack.status == "score-changed", "score-change acknowledgement");
+        for (const auto* value : {"bad|ok", "42-1|", "42-|ok", "x-1|ok",
+             "42-1|unexpected", "42-1|ok|720|0", "42-1|ok|720|-480",
+             "42-1|ok|720", "42-1|ok|not-a-tick|480",
+             "42-1|ok|9223372036854775808|480"})
+            check (!ap::parseScoreCommandAck (value, ack), "invalid acknowledgement accepted");
         for (const auto* value : {"MP1|1000|1000-1|-1", "MP1|1000|1000-1|nan",
              "MP1|1000|1000-1|86401", "MP1|1000|other|1", "MP1|2001|1000-1|1",
              "MP1|1000|1000-1|1|extra", "MP1|1000|1000-1|", "MP1|-1|1000-1|1"})
@@ -35,6 +51,21 @@ int main ()
         check (video.update (7, true, false, true, 6) == 7, "native host seek supersedes selection");
         check (video.update (7, true, false, true, 8) == 8, "another selected measure");
         check (video.update (7, true, false, false, 0) == 7, "expired bridge selection cleared");
+        ap::VideoTimeline stopped;
+        check (stopped.update (20, true, true, true, 0) == 20,
+               "playback ignores a pre-play selection at zero");
+        check (stopped.update (20, true, false, false, 0) == 20,
+               "first invalid stopped sample preserves the host position");
+        check (stopped.update (20, true, false, false, 0) == 20,
+               "second invalid stopped sample preserves the host position");
+        check (stopped.update (20, true, false, true, 0) == 20,
+               "same old selection returning is not a new seek");
+        check (stopped.update (20, true, false, false, 0) == 20,
+               "later missing selection still preserves the stopped position");
+        check (stopped.update (20, true, false, true, 0) == 20,
+               "repeated validity bounce never rewinds to zero");
+        check (stopped.update (20, true, false, true, 24) == 24,
+               "an actual new stopped selection still wins");
         check (ap::parseScoreSyncSnapshot ("MT1|1000|90.000000|7|8|3,3,4;4,4,4", 2000, snapshot), "valid snapshot");
         check (snapshot.bpm == 90 && snapshot.beats == 7 && snapshot.denominator == 8 &&
                snapshot.timeSigChanges.size () == 2, "snapshot metadata");
@@ -61,6 +92,14 @@ int main ()
         check (bars.size () == 2 && bars.front ().bar == 0, "partly visible bar before offset");
         check (ap::parseScoreSyncSnapshot ("MT2|1000|120|4|4|3,3,4|1,1,0;2,4,1;3,2,2|1000-1", 2000, snapshot), "pickup snapshot");
         check (snapshot.measures.size () == 3 && snapshot.session == "1000-1", "pickup duration / session");
+        check (ap::parseScoreSyncSnapshot ("MT3|1000|120|4|4||1,2,0,1,2|1000-1|", 2000, snapshot) &&
+               snapshot.measures.size () == 1 && snapshot.measures[0].readoutDenom == 2,
+               "MS3 actual measure fraction decoded");
+        for (const auto* item : {"1,2,0,1", "1,2,0,1,3", "1,2,0,1,4", "1,2,0,1,2,3"})
+            check (!ap::parseScoreSyncSnapshot (std::string ("MT3|1000|120|4|4||") + item + "|1000-1|", 2000, snapshot),
+                   "invalid MS3 actual fraction rejected");
+        check (ap::parseScoreSyncSnapshot ("MT2|1000|120|4|4|3,3,4|1,1,0;2,4,1;3,2,2|1000-1", 2000, snapshot),
+               "old pickup snapshot remains compatible");
         ap::buildBars (0, 3.4, .25, .5, 4, 4, snapshot.timeSigChanges, bars, snapshot.measures);
         check (bars.size () == 4 && bars[1].beats == 4 && bars[1].durationSec == .5 &&
                bars[1].number == 0 && bars[2].startSec == .75 && bars[2].number == 1 &&
